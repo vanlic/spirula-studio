@@ -55,6 +55,13 @@ struct OverexposureParams {
 };
 static_assert(sizeof(OverexposureParams) == 2 * 8 + 4 * 4, "layout");
 
+struct PhotoGeometryParams {
+    uint64_t depth, median, transmittance, mask, v_depth, v_transmittance;
+    uint32_t width, height, mask_width, mask_height, total, wgs_per_row;
+    float depth_weight, binary_weight, smooth_weight;
+};
+static_assert(sizeof(PhotoGeometryParams) == 88, "layout");
+
 // Mirrors DepthToNormalBwdParams.
 struct DepthToNormalBwdParams {
     uint64_t intrins, dist_coeffs, depths, v_normals, v_depths;
@@ -235,6 +242,41 @@ void overexposure_grad_add(
     vkk::dispatch_flat("pixel_wise_train.overexposure_add",
                        backend::vk::SpecList{}, b * h * w, 128, &p, sizeof(p),
                        &p.wgs_per_row);
+}
+
+void photo_geometry_grad_add(
+    DeviceTensor3D<float> depth,
+    DeviceTensor3D<float> median,
+    DeviceTensor3D<float> transmittance,
+    DeviceTensor3D<bool> mask,
+    PhotoGeometryWeights weights,
+    DeviceTensor3D<float> v_depth,
+    DeviceTensor3D<float> v_transmittance
+) {
+    const auto b = transmittance.size<0>(), h = transmittance.size<1>(), w = transmittance.size<2>();
+    if (b <= 0 || h <= 0 || w <= 0) return;
+    if (!depth.data_ptr() || !median.data_ptr() || !v_depth.data_ptr())
+        weights.depth_median_huber = 0.0f;
+    if (!weights.active()) return;
+
+    const float scale = 1.0f / (3.0f * (float)(b * h * w));
+    PhotoGeometryParams p{};
+    p.depth = (uint64_t)depth.data_ptr();
+    p.median = (uint64_t)median.data_ptr();
+    p.transmittance = (uint64_t)transmittance.data_ptr();
+    p.mask = (uint64_t)mask.data_ptr();
+    p.v_depth = (uint64_t)v_depth.data_ptr();
+    p.v_transmittance = (uint64_t)v_transmittance.data_ptr();
+    p.width = (uint32_t)w;
+    p.height = (uint32_t)h;
+    p.mask_width = mask.data_ptr() ? (uint32_t)mask.size<2>() : 0;
+    p.mask_height = mask.data_ptr() ? (uint32_t)mask.size<1>() : 0;
+    p.total = (uint32_t)(b * h * w);
+    p.depth_weight = weights.depth_median_huber * scale;
+    p.binary_weight = weights.transmittance_binary * scale;
+    p.smooth_weight = weights.transmittance_smooth * scale;
+    vkk::dispatch_flat("pixel_wise_train.photo_geometry_add", backend::vk::SpecList{},
+                       b * h * w, 128, &p, sizeof(p), &p.wgs_per_row);
 }
 
 void depth_to_normal_backward(

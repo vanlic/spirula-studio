@@ -170,6 +170,7 @@
   X("pixel_wise_train.d2n_bwd",                      Geometry,    Pixels) \
   X("pixel_wise_train.lin_to_ray_depth",             Geometry,    Pixels) \
   X("pixel_wise_train.overexposure_add",             Regularizer, Pixels) \
+  X("pixel_wise_train.photo_geometry_add",           Regularizer, Pixels) \
   X("pixel_wise_train.working_to_display_bwd_k",     ColorSpace,  Pixels) \
   X("ppisp_image.ppisp_image_bwd",                   Appearance,  Pixels) \
   X("ppisp_image.ppisp_image_fwd",                   Appearance,  Pixels) \

@@ -10,6 +10,7 @@
 #define CudaDeviceExport ForceInline
 #include "int64_compat.slang"
 #include "shaders/pixel_wise.slang"
+#include "shaders/photo_geometry.slang"
 #undef CudaDeviceExport
 #include "background_noise.slang"
 #include "rgb_format.slang"
@@ -228,6 +229,48 @@ void overexposure_add(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
     p.v_rgb[3 * idx] += g.x;
     p.v_rgb[3 * idx + 1] += g.y;
     p.v_rgb[3 * idx + 2] += g.z;
+}
+
+struct PhotoGeometryParams {
+    float* depth;
+    float* median;
+    float* transmittance;
+    uint* mask;
+    float* v_depth;
+    float* v_transmittance;
+    uint width, height, mask_width, mask_height, total, wgs_per_row;
+    float depth_weight, binary_weight, smooth_weight;
+};
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void photo_geometry_add(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
+                        uniform PhotoGeometryParams p) {
+    uint idx = (wg.y * p.wgs_per_row + wg.x) * 128 + tid;
+    if (idx >= p.total) return;
+    uint x = idx % p.width;
+    uint row = idx / p.width;
+    uint y = row % p.height, batch = row / p.height;
+    if (p.mask_width != 0) {
+        uint mx = min(p.mask_width - 1, uint((float(x) + 0.5f) * p.mask_width / p.width));
+        uint my = min(p.mask_height - 1, uint((float(y) + 0.5f) * p.mask_height / p.height));
+        if (u8_load(p.mask, (batch * p.mask_height + my) * p.mask_width + mx) == 0) return;
+    }
+
+    float t = p.transmittance[idx];
+    float neighbors = 0.0f;
+    if (p.smooth_weight != 0.0f) {
+        if (x > 0) neighbors += photo_transmittance_sign(t, p.transmittance[idx - 1]);
+        if (x + 1 < p.width) neighbors += photo_transmittance_sign(t, p.transmittance[idx + 1]);
+        if (y > 0) neighbors += photo_transmittance_sign(t, p.transmittance[idx - p.width]);
+        if (y + 1 < p.height) neighbors += photo_transmittance_sign(t, p.transmittance[idx + p.width]);
+    }
+    bool use_depth = p.depth_weight != 0.0f;
+    float2 grad = photo_geometry_gradient(
+        use_depth ? p.depth[idx] : 0.0f, use_depth ? p.median[idx] : 0.0f, t,
+        p.depth_weight, p.binary_weight, p.smooth_weight, neighbors);
+    if (use_depth) p.v_depth[idx] += grad.x;
+    p.v_transmittance[idx] += grad.y;
 }
 
 // ---------------------------------------------------------------------------

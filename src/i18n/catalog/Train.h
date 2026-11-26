@@ -27,6 +27,36 @@ namespace train {
 // Presets
 // ===========================================================================
 
+SS_MSG(preset_photo_geometry,
+    EN("General + geometry"),
+    JA("汎用 + 幾何制約"),
+    ZH_HANS("通用 · 几何约束"),
+    ZH_HANT("通用 · 幾何約束"),
+    KO("범용 + 기하 제약"),
+    DE("Allzweck + Geometrie"),
+    FR("Général + géométrie"),
+    ES("General + geometría"),
+    PT("Geral + geometria"),
+    IT("Generale + geometria"),
+    NL("Algemeen + geometrie"),
+    RU("Универсальный + геометрия"),
+    TR("Genel + geometri"));
+
+SS_MSG(preset_photo_geometry_help,
+    EN("General purpose with depth and transmittance constraints."),
+    JA("汎用設定に深度と透過率の制約を追加します。"),
+    ZH_HANS("在通用预设上增加深度和透射率约束。"),
+    ZH_HANT("在通用預設上增加深度和透射率約束。"),
+    KO("범용 설정에 깊이와 투과율 제약을 추가합니다."),
+    DE("Allzweck mit Tiefen- und Transmissionsbedingungen."),
+    FR("Usage général avec contraintes de profondeur et de transmission."),
+    ES("Uso general con restricciones de profundidad y transmitancia."),
+    PT("Uso geral com restrições de profundidade e transmitância."),
+    IT("Uso generale con vincoli su profondità e trasmittanza."),
+    NL("Algemeen met beperkingen op diepte en transmissie."),
+    RU("Универсальный режим с ограничениями глубины и пропускания."),
+    TR("Derinlik ve geçirgenlik kısıtlarıyla genel amaçlı ayar."));
+
 SS_MSG(preset_3dgs,
     EN("General purpose"),
     JA("汎用"),
@@ -416,6 +446,7 @@ struct PresetText {
 
 inline constexpr PresetText kPresetText[] = {
     {"3dgs",              &preset_3dgs,              &preset_3dgs_help},
+    {"photo-geometry",    &preset_photo_geometry,    &preset_photo_geometry_help},
     {"360-camera",        &preset_360_camera,        &preset_360_camera_help},
     {"in-the-wild",       &preset_in_the_wild,       &preset_in_the_wild_help},
     {"centered-object",   &preset_centered_object,   &preset_centered_object_help},

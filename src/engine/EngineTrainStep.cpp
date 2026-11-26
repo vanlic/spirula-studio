@@ -85,7 +85,8 @@ void _engine_arm_step_forward(const EngineStepConfig& cfg,
     {
         const auto& w = cfg.loss.weights;
         engine().fwd.skip_depth_pending =
-            !dist_any(dist_type) && engine().gt.depth.data_ptr() == nullptr &&
+            !dist_any(dist_type) && cfg.loss.photo_geometry.depth_median_huber == 0.0f &&
+            engine().gt.depth.data_ptr() == nullptr &&
             engine().gt.normal.data_ptr() == nullptr &&
             w[(int)LossWeightIndex::MeanMedianDepthSup] == 0.0f &&
             w[(int)LossWeightIndex::MedianDepthNormalReg] == 0.0f &&
@@ -276,7 +277,7 @@ static std::map<std::string, float> _engine_step_fwd_bwd_only(
         cfg.loss.weights[(int)LossWeightIndex::AlphaSup] != 0.0f ||
         cfg.loss.weights[(int)LossWeightIndex::AlphaSupUnder] != 0.0f;
     const bool skip_tiles = engine().gt.has_mask && engine().gt.alpha.data_ptr() != nullptr &&
-        !alpha_reads_masked;
+        !alpha_reads_masked && cfg.loss.photo_geometry.transmittance_smooth == 0.0f;
     if (skip_tiles) {
         const int macro_log2 = engine_bin_macro_log2();
         const int64_t per_image = intersect_tile_count(
@@ -316,7 +317,8 @@ static std::map<std::string, float> _engine_step_fwd_bwd_only(
     engine().fwd.kernel_cut = cfg.loss.raster_kernel_cut;
     {
         SplatStageTimer stage_timer;
-        forward_3dgs(primitive, sh_degree, packed, /*output_median=*/false, (int)dist_type);
+        forward_3dgs(primitive, sh_degree, packed,
+                     cfg.loss.photo_geometry.depth_median_huber != 0.0f, (int)dist_type);
     }
     _engine_step_image_stages(bilagrid_cam_indices);
     _engine_calib_warp_before_loss(step, skip_tiles);
@@ -336,7 +338,8 @@ static std::map<std::string, float> _engine_step_fwd_bwd_only(
         cfg.loss.saturation_threshold,
         cfg.loss.overexposure_reg_weight,
         cfg.loss.color_shift_reg_weight,
-        cfg.loss.color_shift_reg_beta);
+        cfg.loss.color_shift_reg_beta,
+        cfg.loss.photo_geometry);
     _engine_calib_warp_restore_gt();
     engine().fwd.kernel_cut = 0.0f;
     // Less the allocator's time: a buffer growing under a finer trial is not

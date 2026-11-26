@@ -716,6 +716,8 @@ EngineStepConfig build_step_config(const TrainConfig& c, const RunState& st, int
     cfg.loss.saturation_threshold = c.loss_saturation_threshold;
     cfg.loss.luminance_normalization = c.loss_luminance_normalization;
     cfg.loss.overexposure_reg_weight = c.overexposure_reg;
+    cfg.loss.photo_geometry = {c.depth_median_huber_weight, c.transmittance_binary_weight,
+                               c.transmittance_smooth_weight};
     if (st.bilagrid_rgb_init || st.ppisp_init) {
         cfg.loss.color_shift_reg_weight = c.color_shift_reg_weight;
         cfg.loss.color_shift_reg_beta =

@@ -285,6 +285,9 @@ inline bool train_choice_valid(const std::string& value, const char* choices) {
     X(std::optional<bool>, input_depth_is_ray_depth, std::nullopt, "geometry", "basic", "") \
     X(int, supervision_warmup, 0, "geometry", "expert", "")                  \
     X(float, mean_median_depth_weight, 0.0f, "geometry", "advanced", "")     \
+    X(float, depth_median_huber_weight, 0.0f, "geometry", "advanced", "")     \
+    X(float, transmittance_binary_weight, 0.0f, "geometry", "advanced", "")  \
+    X(float, transmittance_smooth_weight, 0.0f, "geometry", "advanced", "")  \
     X(float, median_depth_normal_reg_weight, 0.0f, "geometry", "expert", "") \
     X(float, median_normal_supervision_weight, 0.0f, "geometry", "expert", "") \
     X(float, median_render_normal_reg_weight, 0.0f, "geometry", "expert", "")\
@@ -465,6 +468,7 @@ struct TrainConfig {
 struct TrainPresetInfo { const char* name; };
 inline constexpr TrainPresetInfo kTrainPresets[] = {
     {"3dgs"},
+    {"photo-geometry"},
     {"360-camera"},
     {"in-the-wild"},
     {"centered-object"},
@@ -478,6 +482,12 @@ inline constexpr TrainPresetInfo kTrainPresets[] = {
 
 inline bool train_apply_preset(TrainConfig& c, const std::string& name) {
     if (name == "3dgs") {
+        return true;
+    }
+    if (name == "photo-geometry") {
+        c.depth_median_huber_weight = 0.01f;
+        c.transmittance_binary_weight = 0.2f;
+        c.transmittance_smooth_weight = 0.1f;
         return true;
     }
     if (name == "360-camera") {

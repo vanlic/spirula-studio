@@ -6,6 +6,17 @@
 #include <stdexcept>
 #include <string>
 
+struct PhotoGeometryWeights {
+    float depth_median_huber = 0.0f;
+    float transmittance_binary = 0.0f;
+    float transmittance_smooth = 0.0f;
+
+    bool active() const {
+        return depth_median_huber != 0.0f || transmittance_binary != 0.0f ||
+               transmittance_smooth != 0.0f;
+    }
+};
+
 enum class RawPPISPRegLossIndex {
     SumExposure,
     SumVignettingCrSquared,
@@ -321,6 +332,17 @@ void overexposure_grad_add(
     TorchTensorView rgb,           // [B, H, W, 3], float32 or float16
     float weight,                  // L = weight * mean(max(-x, x-1, 0)^2)
     DeviceTensor3D<float3> v_rgb   // [B, H, W, 3], in/out
+);
+
+
+void photo_geometry_grad_add(
+    DeviceTensor3D<float> depth,
+    DeviceTensor3D<float> median,
+    DeviceTensor3D<float> transmittance,
+    DeviceTensor3D<bool> mask,
+    PhotoGeometryWeights weights,
+    DeviceTensor3D<float> v_depth,
+    DeviceTensor3D<float> v_transmittance
 );
 
 

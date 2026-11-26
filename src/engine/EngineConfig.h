@@ -21,6 +21,7 @@
 // that reaches it through engine_train_step.
 struct LossConfig {
     std::array<float, (int)LossWeightIndex::length> weights{};
+    PhotoGeometryWeights photo_geometry;
     float w_ssim          = 0.0f;
     // This step's kernel (Primitive3DGS::kernel_vis): > 0 cut at that sigma and renormalized,
     // 0 the full gaussian. Training renders only.

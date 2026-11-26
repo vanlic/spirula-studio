@@ -5,6 +5,12 @@
 
 #include "kernels/pixelwise/BackgroundNoise.cuh"
 #include "core/PixelFormat.h"
+#include "core/Interpolation.cuh"
+
+namespace SlangPhotoGeometry {
+#include "generated/set_namespace.cuh"
+#include "generated/photo_geometry.cuh"
+}
 
 // 2 * weight / N for L = weight * mean(max(-x, x-1, 0)^2) over N = B*H*W*3.
 static inline float _overexposure_scale(long b, long h, long w, float weight) {
@@ -516,6 +522,63 @@ void overexposure_grad_add(
         _overexposure_scale(b, h, w, weight),
         _dt3d_to_tv4<float>(v_rgb)
     );
+    CHECK_DEVICE_ERROR(cudaGetLastError());
+}
+
+__global__ void photo_geometry_grad_add_kernel(
+    const float* depth, const float* median, const float* transmittance,
+    const bool* mask, int width, int height, int mask_width, int mask_height,
+    PhotoGeometryWeights weights, float* v_depth, float* v_transmittance
+) {
+    const int pixel = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pixel >= width * height) return;
+    const int batch = blockIdx.y;
+    const int x = pixel % width, y = pixel / width;
+    if (mask && !nearest_sample_b(mask, batch, x, y, width, height, mask_width, mask_height))
+        return;
+
+    const size_t i = (size_t)batch * width * height + pixel;
+    const float t = transmittance[i];
+    float neighbors = 0.0f;
+    if (weights.transmittance_smooth != 0.0f) {
+        using SlangPhotoGeometry::photo_transmittance_sign;
+        if (x > 0) neighbors += photo_transmittance_sign(t, transmittance[i - 1]);
+        if (x + 1 < width) neighbors += photo_transmittance_sign(t, transmittance[i + 1]);
+        if (y > 0) neighbors += photo_transmittance_sign(t, transmittance[i - width]);
+        if (y + 1 < height) neighbors += photo_transmittance_sign(t, transmittance[i + width]);
+    }
+    const bool use_depth = weights.depth_median_huber != 0.0f;
+    const float2 grad = SlangPhotoGeometry::photo_geometry_gradient(
+        use_depth ? depth[i] : 0.0f, use_depth ? median[i] : 0.0f, t,
+        weights.depth_median_huber, weights.transmittance_binary,
+        weights.transmittance_smooth, neighbors);
+    if (use_depth) v_depth[i] += grad.x;
+    v_transmittance[i] += grad.y;
+}
+
+/*[AutoHeaderGeneratorExport]*/
+void photo_geometry_grad_add(
+    DeviceTensor3D<float> depth,
+    DeviceTensor3D<float> median,
+    DeviceTensor3D<float> transmittance,
+    DeviceTensor3D<bool> mask,
+    PhotoGeometryWeights weights,
+    DeviceTensor3D<float> v_depth,
+    DeviceTensor3D<float> v_transmittance
+) {
+    const auto b = transmittance.size<0>(), h = transmittance.size<1>(), w = transmittance.size<2>();
+    if (b <= 0 || h <= 0 || w <= 0) return;
+    if (!depth.data_ptr() || !median.data_ptr() || !v_depth.data_ptr())
+        weights.depth_median_huber = 0.0f;
+    if (!weights.active()) return;
+
+    const float scale = 1.0f / (3.0f * (float)(b * h * w));
+    photo_geometry_grad_add_kernel<<<_LAUNCH_ARGS_2D(h * w, b, 256, 1)>>>(
+        depth.data_ptr(), median.data_ptr(), transmittance.data_ptr(), mask.data_ptr(),
+        (int)w, (int)h, mask.data_ptr() ? (int)mask.size<2>() : 0,
+        mask.data_ptr() ? (int)mask.size<1>() : 0,
+        {weights.depth_median_huber * scale, weights.transmittance_binary * scale,
+         weights.transmittance_smooth * scale}, v_depth.data_ptr(), v_transmittance.data_ptr());
     CHECK_DEVICE_ERROR(cudaGetLastError());
 }
 

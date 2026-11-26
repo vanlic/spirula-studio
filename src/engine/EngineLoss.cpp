@@ -491,6 +491,7 @@ static std::map<std::string, float> _engine_loss(
     float overexposure_reg_weight,
     float color_shift_reg_weight,
     float color_shift_reg_beta,
+    PhotoGeometryWeights photo_geometry,
     TorchTensorView map_out
 ) {
     const bool map_only = _tv_valid(map_out);
@@ -601,6 +602,8 @@ static std::map<std::string, float> _engine_loss(
         loss_weights[(int)LossWeightIndex::MedianDepthNormalReg] > 0.0f ||
         loss_weights[(int)LossWeightIndex::MedianNormalSup] > 0.0f ||
         loss_weights[(int)LossWeightIndex::MedianRenderNormalReg] > 0.0f;
+    const bool need_median_grad = has_median && (median_normal_active ||
+        loss_weights[(int)LossWeightIndex::MeanMedianDepthSup] > 0.0f);
     if (has_median) {
         median_depth = TorchTensorView(
             (uint64_t)engine().fwd.render_median.data_ptr(), 4, {C, H, W, 1});
@@ -636,7 +639,7 @@ static std::map<std::string, float> _engine_loss(
         engine().bilagrid_normal.enabled,      // gt_normal (true when bilagrid normal)
         true,                                  // pred_transmittance
         has_rgb_dist && !derive_rgb_dist, has_depth_dist, has_normal_dist, // distortion
-        has_median,                            // pred_median_depth
+        need_median_grad,                      // pred_median_depth
         has_median && median_normal_active,    // pred_median_normal
     };
 
@@ -661,7 +664,7 @@ static std::map<std::string, float> _engine_loss(
     }
     if (_tv_valid(render_normal))
         pixel_grads.v_render_normal = _pool_tv(PoolSlot::EngVRenderNormal, C, H, W, 3);
-    if (has_median) {
+    if (need_median_grad) {
         pixel_grads.v_median_depth = _pool_tv(PoolSlot::EngVMedianDepth, C, H, W, 1);
         if (median_normal_active)
             pixel_grads.v_median_normal = _pool_tv(PoolSlot::EngVMedianNormal, C, H, W, 3);
@@ -912,6 +915,16 @@ static std::map<std::string, float> _engine_loss(
         );
     }
 
+    if (photo_geometry.active()) {
+        photo_geometry_grad_add(
+            std::get<1>(engine().fwd.renders), engine().fwd.render_median,
+            engine().fwd.render_Ts,
+            engine().gt.has_mask ? engine().gt.alpha : DeviceTensor3D<bool>(),
+            photo_geometry, _tv_valid(pixel_grads.v_render_depth) ?
+                DeviceTensor3D<float>(pixel_grads.v_render_depth) : DeviceTensor3D<float>(),
+            DeviceTensor3D<float>(pixel_grads.v_render_Ts));
+    }
+
     // --- Rasterization + projection backward ---
     // Build accum_weight_map from loss_map (pixel-space -> per-splat mapping in raster bwd)
     DeviceTensor3D<float> accum_weight_map;
@@ -924,8 +937,8 @@ static std::map<std::string, float> _engine_loss(
         pixel_grads.v_render_Ts,
         accum_weight_map,
         (DensifyAccumMode)loss_map_accum_mode,
-        has_median ? DeviceTensor3D<float>(pixel_grads.v_median_depth)
-                   : DeviceTensor3D<float>(),
+        need_median_grad ? DeviceTensor3D<float>(pixel_grads.v_median_depth)
+                         : DeviceTensor3D<float>(),
         pixel_grads.v_rgb_dist,
         pixel_grads.v_depth_dist,
         pixel_grads.v_normal_dist,
@@ -994,7 +1007,8 @@ std::map<std::string, float> engine_compute_loss_backward(
     float saturation_threshold,
     float overexposure_reg_weight,
     float color_shift_reg_weight,
-    float color_shift_reg_beta
+    float color_shift_reg_beta,
+    PhotoGeometryWeights photo_geometry
 ) {
     StepTimingScope timing(StepPart::Loss, StepScale::Pixels);
     return _engine_loss(loss_weights, w_ssim, perceptual_loss, num_loss_scales,
@@ -1004,7 +1018,7 @@ std::map<std::string, float> engine_compute_loss_backward(
                         loss_map_clip_quantile, loss_map_power,
                         loss_map_accum_mode, saturation_threshold,
                         overexposure_reg_weight,
-                        color_shift_reg_weight, color_shift_reg_beta,
+                        color_shift_reg_weight, color_shift_reg_beta, photo_geometry,
                         _tv_null());
 }
 
@@ -1022,6 +1036,6 @@ bool engine_preview_loss_map(const LossConfig& loss, TorchTensorView out) {
                  loss.loss_map_normalize,
                  loss.loss_map_clip_quantile, loss.loss_map_power,
                  loss.loss_map_accum_mode, loss.saturation_threshold,
-                 0.0f, 0.0f, 0.0f, out);
+                 0.0f, 0.0f, 0.0f, {}, out);
     return true;
 }
