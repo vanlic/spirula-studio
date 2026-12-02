@@ -147,9 +147,10 @@ if(SS_BUILD_SFM)
     # nothing with the training engine.
     list(APPEND SS_TOOL_SOURCES
          ${SS_SRC}/app/PoseSurvey.cpp
+         ${SS_SRC}/app/cli/capture_main.cpp
          ${SS_SRC}/app/cli/sfm_main.cpp
          ${SS_SRC}/app/cli/sfm_ba.cpp)
-    list(APPEND SS_TOOL_DEFS SS_TOOL_SFM=1)
+    list(APPEND SS_TOOL_DEFS SS_TOOL_SFM=1 SS_TOOL_CAPTURE=1)
     list(APPEND SS_TOOL_LIBS ss_sfm)
 endif()
 

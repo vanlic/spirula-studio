@@ -1238,7 +1238,7 @@ void TrainerSession::load_lidar_scan() {
         (cfg.resume.empty() && cfg.init_ply.empty() && cfg.random_init != "always");
     lidar = std::make_unique<app::lidar::TrainingScan>(
         resolve(cfg.lidar_scan), resolve(cfg.lidar_poses), seed_from_scan ? &seeds : nullptr,
-        cfg.lidar_only);
+        cfg.lidar_only, cfg.partition.empty() ? nullptr : roi.get());
     if (cfg.lidar_only) {
         const auto center = dsparse::resolve_scene_center(cfg.scene_center, cfg.scene_center_threshold,
             nullptr, 0, seeds.xyz.data(), seeds.num());

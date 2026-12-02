@@ -6,12 +6,15 @@
 #include "app/gui/FileDialog.h"
 #include "i18n/Message.h"
 
+#include <functional>
+
 namespace gui {
 
 class PoseSurveyPanel {
 public:
     void drawButton(const std::string& workspace, bool disabled);
-    void draw();
+    void drawCaptureButton(bool disabled, bool full_width = false);
+    void draw(bool disabled, const std::function<void(const std::string&)>& open_model);
     bool busy() const { return runner_.busy(); }
 
 private:
@@ -24,8 +27,13 @@ private:
     bool pathRow(const spirula::i18n::Msg& label, std::string& path, FileDialog::Mode mode,
                  const std::vector<std::string>& extensions = {}, bool relative = false);
     void start();
+    void drawCapture();
+    void drawSurvey();
 
     bool open_ = false, plane_ = false, replace_ = false;
+    bool capture_ = false;
+    int capture_method_ = 0;
+    std::string capture_root_, capture_config_, capture_model_;
     float focal_ = 0, overlap_ = 80;
     std::string images_, output_, masks_, scan_, transform_, intrinsics_, flat_;
     std::string first_ = "0", second_ = "1", status_;

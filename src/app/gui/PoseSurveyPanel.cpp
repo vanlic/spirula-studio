@@ -2,7 +2,13 @@
 
 #ifdef SS_TOOL_SFM
 #include "app/AppPaths.h"
+#include "app/Tools.h"
+#include "app/gui/Subprocess.h"
 #include "app/gui/Ui.h"
+#include "i18n/Locale.h"
+#include "i18n/catalog/Dataset.h"
+#include "i18n/catalog/Gui.h"
+#include "i18n/catalog/Partition.h"
 #include "i18n/catalog/PoseSurvey.h"
 
 #include <algorithm>
@@ -46,7 +52,7 @@ bool PoseSurveyPanel::pathRow(const ui::Msg& label, std::string& path, FileDialo
     const bool edited = ImGui::IsItemDeactivatedAfterEdit();
     ImGui::SameLine();
     if (ui::Button(M::browse)) {
-        picker_.open(label.get(), mode, extensions, images_);
+        picker_.open(label.get(), mode, extensions, capture_ ? capture_root_ : images_);
         pick_target_ = &path;
         relative_pick_ = relative;
     }
@@ -57,6 +63,8 @@ bool PoseSurveyPanel::pathRow(const ui::Msg& label, std::string& path, FileDialo
 void PoseSurveyPanel::drawButton(const std::string& workspace, bool disabled) {
     ImGui::BeginDisabled(disabled);
     if (ui::Button(M::title)) {
+        if (capture_) { log_.clear(); status_.clear(); }
+        capture_ = false;
         open_ = true;
         if (!workspace.empty() && images_.empty()) {
             std::error_code ec;
@@ -64,6 +72,37 @@ void PoseSurveyPanel::drawButton(const std::string& workspace, bool disabled) {
             if (fs::is_directory(root / "images", ec)) images_ = (root / "images").u8string();
             if (fs::is_directory(root / "masks", ec)) masks_ = (root / "masks").u8string();
         }
+    }
+    ImGui::EndDisabled();
+}
+
+void PoseSurveyPanel::drawCaptureButton(bool disabled, bool full_width) {
+    ImGui::BeginDisabled(disabled);
+    if (ui::Button(M::capture_title, ImVec2(full_width ? -1.0f : 0.0f, 0))) {
+        if (!capture_) { log_.clear(); status_.clear(); }
+        capture_ = true;
+        open_ = true;
+    }
+    ImGui::EndDisabled();
+}
+
+void PoseSurveyPanel::drawCapture() {
+    namespace P = spirula::i18n::msg::partition;
+    pathRow(M::capture_folder, capture_root_, FileDialog::Mode::Folder);
+    pathRow(M::capture_config, capture_config_, FileDialog::Mode::File, {".json"});
+    ui::Combo(P::lbl_method, &capture_method_, {&M::capture_default, &P::meth_lcc, &P::meth_voronoi});
+    ImGui::BeginDisabled(capture_root_.empty() || picker_.is_open());
+    if (ui::Button(M::capture_start)) {
+        namespace i18n = spirula::i18n;
+        std::vector<std::string> args{app::exe_path(), app::kToolCapture, capture_root_,
+                                      "--lang", i18n::code(i18n::current())};
+        if (!capture_config_.empty()) args.insert(args.end(), {"--config", capture_config_});
+        if (capture_method_ != 0)
+            args.insert(args.end(), {"--partition", capture_method_ == 1 ? "lcc" : "voronoi"});
+        log_.clear();
+        status_.clear();
+        capture_model_.clear();
+        runner_.start(args);
     }
     ImGui::EndDisabled();
 }
@@ -91,14 +130,21 @@ void PoseSurveyPanel::start() {
     runner_.start(args);
 }
 
-void PoseSurveyPanel::draw() {
-    for (auto& line : runner_.drain_log()) log_.push_back(std::move(line));
-    if (log_.size() > 400) log_.erase(log_.begin(), log_.end() - 400);
+void PoseSurveyPanel::draw(bool disabled, const std::function<void(const std::string&)>& open_model) {
     const int result = runner_.take_exit_code();
-    if (result != CommandRunner::kNoResult)
-        status_ = result == 0 ? std::string(M::done.get()) + "\n" + (fs::u8path(output_) / "sparse" / "0").u8string() +
-                               "\n" + (fs::u8path(output_) / app::survey::kReportFile).u8string()
-                             : spirula::i18n::format(M::failed, {result});
+    for (auto& line : runner_.drain_log()) {
+        const std::string prefix = "[capture] Model ";
+        if (capture_ && line.rfind(prefix, 0) == 0) capture_model_ = line.substr(prefix.size());
+        log_.push_back(std::move(line));
+    }
+    if (log_.size() > 400) log_.erase(log_.begin(), log_.end() - 400);
+    if (result == kCancelled) status_ = spirula::i18n::msg::dataset::cancelled.get();
+    else if (result != CommandRunner::kNoResult) {
+        if (result != 0) status_ = spirula::i18n::format(M::failed, {result});
+        else if (capture_) status_ = capture_model_;
+        else status_ = std::string(M::done.get()) + "\n" + (fs::u8path(output_) / "sparse" / "0").u8string() +
+                       "\n" + (fs::u8path(output_) / app::survey::kReportFile).u8string();
+    }
     if (picker_.draw() && pick_target_) {
         *pick_target_ = picker_.result();
         if (relative_pick_) {
@@ -110,12 +156,34 @@ void PoseSurveyPanel::draw() {
     if (!picker_.is_open()) pick_target_ = nullptr;
     if (!open_) return;
     ImGui::SetNextWindowSize(ImVec2(660, 800), ImGuiCond_FirstUseEver);
-    const std::string title = std::string(M::title.get()) + "###pose-survey";
+    const std::string title = capture_ ? std::string(M::capture_title.get()) + "###capture-workflow"
+                                       : std::string(M::title.get()) + "###pose-survey";
     if (!ImGui::Begin(title.c_str(), runner_.busy() ? nullptr : &open_)) {
         ImGui::End();
         return;
     }
-    ImGui::BeginDisabled(runner_.busy() || picker_.is_open());
+    ImGui::BeginDisabled(disabled || runner_.busy() || picker_.is_open());
+    if (capture_) drawCapture();
+    else drawSurvey();
+    ImGui::EndDisabled();
+    if (runner_.busy() && ui::Button(M::cancel)) runner_.cancel();
+    if (!status_.empty()) ui::TextWrappedRaw(status_);
+    if (capture_ && !capture_model_.empty() && status_ == capture_model_ && !disabled &&
+        ui::Button(spirula::i18n::msg::gui::home_open_splat)) {
+        open_ = false;
+        open_model(capture_model_);
+    }
+    if (!log_.empty()) {
+        ImGui::BeginChild("##survey-log", ImVec2(0, 175), ImGuiChildFlags_Borders);
+        const bool bottom = ImGui::GetScrollY() >= ImGui::GetScrollMaxY();
+        for (const auto& line : log_) ui::TextRaw(line);
+        if (bottom) ImGui::SetScrollHereY(1.0f);
+        ImGui::EndChild();
+    }
+    ImGui::End();
+}
+
+void PoseSurveyPanel::drawSurvey() {
     pathRow(M::images, images_, FileDialog::Mode::Folder);
     pathRow(M::output, output_, FileDialog::Mode::Folder);
     pathRow(M::masks, masks_, FileDialog::Mode::Folder);
@@ -190,17 +258,6 @@ void PoseSurveyPanel::draw() {
     ImGui::BeginDisabled(!valid || picker_.is_open());
     if (ui::Button(M::run)) start();
     ImGui::EndDisabled();
-    ImGui::EndDisabled();
-    if (runner_.busy() && ui::Button(M::cancel)) runner_.cancel();
-    if (!status_.empty()) ui::TextWrappedRaw(status_);
-    if (!log_.empty()) {
-        ImGui::BeginChild("##survey-log", ImVec2(0, 175), ImGuiChildFlags_Borders);
-        const bool bottom = ImGui::GetScrollY() >= ImGui::GetScrollMaxY();
-        for (const auto& line : log_) ui::TextRaw(line);
-        if (bottom) ImGui::SetScrollHereY(1.0f);
-        ImGui::EndChild();
-    }
-    ImGui::End();
 }
 
 }  // namespace gui

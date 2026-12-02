@@ -77,6 +77,53 @@ and Adam moments.
 Inside this mode the trainer keeps the model in metric space and uses the
 non-fused, float32 optimizer. `--lidar-weight 0` leaves normal training active.
 
+## One-click Zhizhi reconstruction
+
+Select **One-click Zhizhi reconstruction** on the home or New Dataset screen,
+choose the capture folder and start. The same workflow is available in a
+build with SfM enabled:
+
+```powershell
+spirula capture "D:/captures/scan"
+spirula capture "D:/captures/scan" --partition voronoi
+spirula capture --print-config
+```
+
+The capture folder contains `0/` and `1/` with paired JPG, JPEG or PNG
+photos, `frames.csv`, one LAZ, and `镜头雷达关系.txt` (or `extrinsics.txt`).
+The frame ID matches the stem of each pair, and the CSV header is
+`frame_id,time_sec,x,y,z,qx,qy,qz,qw`. The three extrinsic rows are camera 0
+to camera 1, camera 0 to LiDAR, and camera 1 to LiDAR, in
+`tx ty tz qx qy qz qw` order with translations in metres. Optional
+`intrinsics.txt` and `masks/` use the known-pose survey formats below.
+
+The default CSV pose is camera 0 to world. The workflow uses the extrinsics
+to derive the timed LiDAR origins. Use `"trajectory_frame": "lidar"` when the
+CSV gives LiDAR to world instead. LAZ point timestamps and CSV times must use
+the same clock and the scan must already be in the trajectory's metric frame.
+
+The workflow runs the staged dual-fisheye BA with scan planes, partitions the
+result, trains every part with images and timed LiDAR, and merges part
+ownership into `merged.ply`. LCC uses the scan for visibility and defaults to
+8 GPixels and 0.2 m voxels. Voronoi uses the reconstructed camera positions.
+Each part uses the `lidar-pinhole` training preset. It splits fisheye photos
+into perspective views, warps their masks with them, and defaults to SH
+degree 0, a 7,000,000 splat cap, and 30,000 steps.
+The merged count depends on how many splats the ownership merge retains.
+
+Save settings as `spirula-capture.json` in the capture folder or choose a JSON
+file in the GUI. Use `--config FILE` in the CLI to select a different file.
+Omitted keys take their defaults. A partition choice made in the GUI or
+with `--partition` overrides the JSON. Voronoi uses `voronoi_parts` (0 for
+automatic) and `voronoi_max_images` (the automatic core image cap). The
+`gpixels` and `voxel_size` settings apply to LCC.
+
+Each run writes to a new directory under `spirula-capture/` in the capture
+folder. The CLI can use a new directory specified with `--output DIR`.
+The output contains the effective JSON settings, the BA report and COLMAP
+dataset under `dataset/`, `partition.json`, part runs under `parts/`, and the
+merged PLY. The GUI can open the merged model when the workflow completes.
+
 ## Reconstruct from known poses
 
 On the New Dataset screen, open **Reconstruct from known poses**. Choose the

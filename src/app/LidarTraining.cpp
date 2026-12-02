@@ -1,6 +1,7 @@
 #include "app/LidarTraining.h"
 
 #include "data/PointCloudFile.h"
+#include "data/Region.h"
 #include "sfm/geometry/LinAlg.h"
 
 #include <algorithm>
@@ -86,7 +87,7 @@ std::vector<Pose> read_poses(const std::string& path) {
 }  // namespace
 
 TrainingScan::TrainingScan(const std::string& scan, const std::string& trajectory,
-                           ColmapPoints3D* seeds, bool matched_seeds) {
+                           ColmapPoints3D* seeds, bool matched_seeds, const spirula::Region* region) {
     const std::vector<Pose> poses = read_poses(trajectory);
     spirula::cloud::Reader reader(scan);
     if (reader.info().format != spirula::cloud::Format::Las)
@@ -121,11 +122,13 @@ TrainingScan::TrainingScan(const std::string& scan, const std::string& trajector
     };
     spirula::e57::Point first_return{};
     size_t index = 0;
+    bool timed_returns = false;
     reader.read([&](const spirula::e57::Point* points, size_t count) {
         for (size_t i = 0; i < count; ++i, ++index) {
             const auto& p = points[i];
             if (!std::isfinite(p.xyz[0]) || !std::isfinite(p.xyz[1]) || !std::isfinite(p.xyz[2])) continue;
-            if (seeds && !matched_seeds && seed(rng)) add_seed(p);
+            const bool inside = !region || region->contains(p.xyz);
+            if (seeds && inside && !matched_seeds && seed(rng)) add_seed(p);
             if (!std::isfinite(p.gps_time) || p.gps_time < first || p.gps_time > last) continue;
             const size_t frame = std::min(frames_.size() - 1, size_t((p.gps_time - first) / frame_seconds));
             auto& target = frames_[frame];
@@ -133,6 +136,8 @@ TrainingScan::TrainingScan(const std::string& scan, const std::string& trajector
             const sfm::Vec3 delta{p.xyz[0] - target.origin[0], p.xyz[1] - target.origin[1],
                                   p.xyz[2] - target.origin[2]};
             if (delta.dot(delta) < kMinDepth * kMinDepth) continue;
+            timed_returns = true;
+            if (!inside) continue;
             if (seeds && matched_seeds && seed(rng)) add_seed(p);
             if (index % 4 && !target.points.empty()) continue;
             if (point_count_ == 0) first_return = p;
@@ -142,11 +147,12 @@ TrainingScan::TrainingScan(const std::string& scan, const std::string& trajector
     });
     frames_.erase(std::remove_if(frames_.begin(), frames_.end(),
                                 [](const Frame& f) { return f.points.empty(); }), frames_.end());
-    if (frames_.empty()) throw std::runtime_error("No scan point times overlap the LiDAR trajectory");
+    if (!timed_returns) throw std::runtime_error("No scan point times overlap the LiDAR trajectory");
     if (seeds && matched_seeds && seeds->num() == 0) add_seed(first_return);
 }
 
 bool TrainingScan::sample(int step, const std::array<double, 3>& center, LidarTrainingView& view) const {
+    if (frames_.empty()) return false;
     std::mt19937 rng(static_cast<uint32_t>(step));
     const Frame& frame = frames_[std::uniform_int_distribution<size_t>(0, frames_.size() - 1)(rng)];
     const auto& p = frame.points[std::uniform_int_distribution<size_t>(0, frame.points.size() - 1)(rng)];

@@ -3726,7 +3726,8 @@ void GuiApp::frame() {
         case Screen::Mesh:   draw_mesh();   break;
     }
 #ifdef SS_TOOL_SFM
-    _pose_survey.draw();
+    _pose_survey.draw(native_work_busy() || _batch_active,
+                      [this](const std::string& path) { request_open_splat(path); });
 #endif
     if (_roi_editor.is_open()) _roi_editor.draw();
 
@@ -4149,6 +4150,9 @@ void GuiApp::draw_home() {
     }
     ImGui::EndDisabled();
     ui::help_on_hover_disabled(tmsg::preset_lidar_help);
+#ifdef SS_TOOL_SFM
+    _pose_survey.drawCaptureButton(native_work_busy() || _batch_active, true);
+#endif
     // Only runs saved with full checkpoints can resume; File menu still has it.
     if (_keep_full_ckpt) {
         ImGui::BeginDisabled(native_work_busy() || training_busy());
@@ -9283,6 +9287,8 @@ void GuiApp::draw_new_dataset() {
     ImGui::Spacing();
 #ifdef SS_TOOL_SFM
     _pose_survey.drawButton(_workspace, native_work_busy());
+    ImGui::SameLine();
+    _pose_survey.drawCaptureButton(native_work_busy() || _batch_active);
 #endif
 
     // What the run says about itself, read before the layout is decided:

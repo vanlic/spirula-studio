@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -20,6 +21,11 @@ struct PoseTable {
 };
 
 std::vector<std::string> previewColumns(const std::string& path, bool header);
+struct CaptureInputs {
+    std::string images, camera_poses, rig, lidar_poses;
+};
+CaptureInputs prepareCapture(const std::string& source, const std::string& output,
+                             bool lidar_reference, const std::atomic<bool>& cancel);
 int runCommand(int argc, char** argv);
 
 }  // namespace app::survey

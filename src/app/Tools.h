@@ -59,6 +59,7 @@ constexpr const char* kToolGui   = "gui";
 constexpr const char* kToolEncode = "encode";
 constexpr const char* kToolE57 = "e57";
 constexpr const char* kToolLidar = "lidar";
+constexpr const char* kToolCapture = "capture";
 constexpr const char* kToolPartition = "partition";
 constexpr const char* kToolMarker = "marker";
 
@@ -75,6 +76,9 @@ int spirula_sfm_main(int argc, char** argv);
 #endif
 #ifdef SS_TOOL_SAM
 int spirula_sam_main(int argc, char** argv);
+#endif
+#ifdef SS_TOOL_CAPTURE
+int spirula_capture_main(int argc, char** argv);
 #endif
 #ifdef SS_TOOL_GEOMETRY
 int spirula_geometry_main(int argc, char** argv);

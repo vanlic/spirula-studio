@@ -463,6 +463,7 @@ struct TrainConfig {
 // (app/cli/main.cpp, app/gui/GuiApp.cpp) static_assert that the two lists are
 // the same length.
 struct TrainPresetInfo { const char* name; };
+inline constexpr char kLidarPinholePreset[] = "lidar-pinhole";
 inline constexpr TrainPresetInfo kTrainPresets[] = {
     {"3dgs"},
     {"360-camera"},
@@ -473,6 +474,7 @@ inline constexpr TrainPresetInfo kTrainPresets[] = {
     {"meshing"},
     {"2dgs"},
     {"lidar"},
+    {kLidarPinholePreset},
     // {"academic-baseline"},  // hidden by default, uncomment to enable
 };
 
@@ -486,6 +488,31 @@ inline bool train_apply_preset(TrainConfig& c, const std::string& name) {
         // c.primitive = "mip";
         c.erank_reg = 0.01f;
         c.long_axis_split_opacity_k = {0.5f, 0.55f, 15000.0f};
+        return true;
+    }
+    if (name == kLidarPinholePreset) {
+        train_apply_preset(c, "360-camera");
+        c.sh_degree = 0;
+        c.cap_max = 7000000;
+        c.save_full_checkpoint = true;
+        c.apply_loss_for_mask = false;
+        c.scale_init = 1.0f;
+        c.opacity_init = 0.25f;
+        c.min_init_fraction = 0.0f;
+        c.noise_lr = 0.0f;
+        c.noise_lr_final = 0.0f;
+        c.ssim_lambda = 0.4f;
+        c.num_loss_scales = 1;
+        c.normal_reg_weight = 0.0f;
+        c.normal_supervision_weight = 0.0f;
+        c.scale_reg = 0.0f;
+        c.erank_reg = 0.0f;
+        c.projective_depth_lr = 0.0f;
+        c.scales_lr = 0.005f;
+        c.quats_lr = 0.001f;
+        c.opacities_lr = 0.05f;
+        c.features_dc_lr = 0.0025f;
+        c.use_scale_agnostic_mean = false;
         return true;
     }
     if (name == "in-the-wild") {

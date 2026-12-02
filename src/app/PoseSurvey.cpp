@@ -16,7 +16,10 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <limits>
+#include <locale>
+#include <map>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -312,6 +315,114 @@ std::vector<std::string> previewColumns(const std::string& path, bool header) {
     auto values = fields(line, separator(line));
     if (!header) for (size_t i = 0; i < values.size(); ++i) values[i] = std::to_string(i + 1) + "  " + values[i];
     return values;
+}
+
+CaptureInputs prepareCapture(const std::string& source, const std::string& output,
+                             bool lidar_reference, const std::atomic<bool>& cancel) {
+    const fs::path root = fs::u8path(source), out = fs::u8path(output);
+    const fs::path frames = root / "frames.csv";
+    fs::path extrinsics = root / fs::u8path(u8"\u955c\u5934\u96f7\u8fbe\u5173\u7cfb.txt");
+    if (!fs::is_regular_file(extrinsics)) extrinsics = root / "extrinsics.txt";
+    std::ifstream calibration(extrinsics);
+    if (!calibration) throw std::runtime_error("Cannot read capture extrinsics: " + extrinsics.u8string());
+    std::vector<Pose> transforms;
+    std::string rig_row;
+    for (std::string line; readLine(calibration, line);) {
+        const auto v = fields(line, ' ');
+        if (v.empty() || v.front().find_first_of("+-0123456789.") != 0) continue;
+        if (v.size() != 7) throw std::runtime_error(extrinsics.u8string() + ": expected tx ty tz qx qy qz qw");
+        double p[7];
+        std::transform(v.begin(), v.end(), p, number);
+        if (transforms.empty()) {
+            for (double value : p) rig_row += json_number_exact(value) + " ";
+        }
+        transforms.push_back(makePose(p + 3, p));
+    }
+    if (transforms.size() != 3)
+        throw std::runtime_error(extrinsics.u8string() + ": expected camera 0 to 1 and both camera-to-LiDAR transforms");
+    const Pose error = relativePose(transforms[0], composePose(invertPose(transforms[2]), transforms[1]));
+    if (error.t.norm() > 0.01 || rotationAngleDeg(error.R) > 0.1)
+        throw std::runtime_error(extrinsics.u8string() + ": extrinsic loop closure exceeds 0.01 m or 0.1 degrees");
+    const Pose& lidar_from_camera = transforms[1];
+    const Pose camera_from_lidar = invertPose(lidar_from_camera);
+
+    std::ifstream in(frames);
+    std::string line;
+    if (!readLine(in, line)) throw std::runtime_error("Cannot read " + frames.u8string());
+    const char sep = separator(line);
+    const auto header = fields(line, sep);
+    const char* names[] = {"frame_id", "time_sec", "qx", "qy", "qz", "qw", "x", "y", "z"};
+    std::array<size_t, 9> columns{};
+    for (size_t i = 0; i < columns.size(); ++i) {
+        const auto it = std::find(header.begin(), header.end(), names[i]);
+        if (it == header.end()) throw std::runtime_error("Missing frames.csv column: " + std::string(names[i]));
+        columns[i] = size_t(it - header.begin());
+    }
+    std::array<std::map<std::string, fs::path>, 2> photos;
+    for (size_t lens = 0; lens < photos.size(); ++lens) {
+        for (const auto& entry : fs::directory_iterator(root / std::to_string(lens))) {
+            if (!entry.is_regular_file()) continue;
+            const auto& path = entry.path();
+            std::string ext = path.extension().u8string();
+            for (char& c : ext) c = char(std::tolower(static_cast<unsigned char>(c)));
+            if (ext != ".jpg" && ext != ".jpeg" && ext != ".png") continue;
+            const std::string id = numericKey(path.stem().u8string());
+            if (!photos[lens].emplace(id, path).second)
+                throw std::runtime_error("Duplicate photo frame in lens " + std::to_string(lens) + ": " + id);
+        }
+    }
+    const fs::path images = out / "images";
+    const fs::path camera_csv = out / "camera-poses.csv";
+    const fs::path lidar_csv = out / "lidar-poses.csv";
+    const fs::path rig_txt = out / "rig.txt";
+    std::ofstream cameras(camera_csv), lidar(lidar_csv), rig(rig_txt);
+    for (auto* file : {&cameras, &lidar, &rig}) {
+        file->imbue(std::locale::classic());
+        *file << std::setprecision(std::numeric_limits<double>::max_digits10);
+    }
+    cameras << "frame_id,qx,qy,qz,qw,x,y,z\n";
+    lidar << "time_sec,x,y,z\n";
+    rig << rig_row << '\n';
+    std::set<std::string> ids;
+    std::set<double> times;
+    while (readLine(in, line)) {
+        if (cancel.load()) return {};
+        const auto v = fields(line, sep);
+        if (v.size() <= *std::max_element(columns.begin(), columns.end()))
+            throw std::runtime_error("Short row in frames.csv");
+        double p[7];
+        for (size_t i = 0; i < 7; ++i) p[i] = number(v.at(columns[i + 2]));
+        const std::string id = numericKey(v.at(columns[0]));
+        const double time = number(v.at(columns[1]));
+        if (id.empty() || id.find_first_not_of("0123456789") != std::string::npos)
+            throw std::runtime_error("Invalid frame_id in frames.csv: " + id);
+        if (!ids.insert(id).second || !times.insert(time).second)
+            throw std::runtime_error("Duplicate frame ID or timestamp in frames.csv: " + id);
+        fs::path stem;
+        for (size_t lens = 0; lens < photos.size(); ++lens) {
+            const auto at = photos[lens].find(id);
+            if (at == photos[lens].end())
+                throw std::runtime_error("Missing photo for frame " + id + " in lens " + std::to_string(lens));
+            const auto& path = at->second;
+            if (lens == 0) stem = path.stem();
+            else if (path.stem() != stem)
+                throw std::runtime_error("Lens filenames must have the same stem for frame " + id);
+            prepareTrainingFile(path, images / std::to_string(lens) / path.filename());
+        }
+        const Pose reference = makePose(p, p + 4);
+        const Pose camera = lidar_reference ? composePose(reference, lidar_from_camera) : reference;
+        const Pose laser = lidar_reference ? reference : composePose(reference, camera_from_lidar);
+        const Quat q = rotationToQuaternion(camera.R);
+        cameras << id << ',' << q[1] << ',' << q[2] << ',' << q[3] << ',' << q[0]
+                << ',' << camera.t.x << ',' << camera.t.y << ',' << camera.t.z << '\n';
+        lidar << time << ',' << laser.t.x << ',' << laser.t.y << ',' << laser.t.z << '\n';
+    }
+    if (ids.size() < 2) throw std::runtime_error("frames.csv needs at least two frames");
+    for (auto* file : {&cameras, &lidar, &rig}) {
+        file->close();
+        if (!*file) throw std::runtime_error("Cannot write capture inputs in " + output);
+    }
+    return {images.u8string(), camera_csv.u8string(), rig_txt.u8string(), lidar_csv.u8string()};
 }
 
 int runCommand(int argc, char** argv) {

@@ -16,6 +16,9 @@
 #include "i18n/catalog/Cli.h"
 #include "i18n/catalog/BackgroundExport.h"
 #include "i18n/catalog/Dense.h"
+#ifdef SS_TOOL_CAPTURE
+#include "i18n/catalog/PoseSurvey.h"
+#endif
 #ifdef SS_HAVE_LPIPS
 #include "app/EvalLpips.h"
 #endif
@@ -79,6 +82,9 @@ const std::vector<Tool>& tools() {
 #endif
 #ifdef SS_TOOL_SFM
         {app::kToolSfm, &cmsg::tool_sfm, spirula_sfm_main},
+#endif
+#ifdef SS_TOOL_CAPTURE
+        {app::kToolCapture, &spirula::i18n::msg::survey::capture_title, spirula_capture_main},
 #endif
 #ifdef SS_TOOL_TRAIN
         {app::kToolTrain, &cmsg::tool_train, spirula_train_main},

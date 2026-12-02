@@ -408,6 +408,30 @@ SS_MSG(lidar_depth_metric,
     NL("LiDAR-diepteverlies {0}"), RU("Потери глубины LiDAR {0}"),
     TR("LiDAR derinlik kaybı {0}"));
 
+SS_MSG(preset_lidar_pinhole,
+    EN("LiDAR + fisheye photos"), JA("LiDAR と魚眼写真"),
+    ZH_HANS("雷达与鱼眼照片"), ZH_HANT("雷達與魚眼照片"),
+    KO("LiDAR와 어안 사진"), DE("LiDAR und Fischaugenfotos"),
+    FR("LiDAR et photos fisheye"), ES("LiDAR y fotos de ojo de pez"),
+    PT("LiDAR e fotos olho de peixe"), IT("LiDAR e foto fisheye"),
+    NL("LiDAR en fisheye-foto's"), RU("LiDAR и fisheye-снимки"),
+    TR("LiDAR ve balık gözü fotoğraflar"));
+
+SS_MSG(preset_lidar_pinhole_help,
+    EN("Train on perspective views cut from fisheye photos."),
+    JA("魚眼写真から切り出した透視ビューで学習。"),
+    ZH_HANS("将鱼眼照片拆成透视视图后训练。"),
+    ZH_HANT("將魚眼照片拆成透視視圖後訓練。"),
+    KO("어안 사진을 원근 뷰로 나눠 학습합니다."),
+    DE("Trainiert mit perspektivischen Ansichten aus Fischaugenfotos."),
+    FR("Entraîne sur des vues en perspective issues du fisheye."),
+    ES("Entrena con vistas en perspectiva de fotos de ojo de pez."),
+    PT("Treina com vistas em perspectiva de fotos olho de peixe."),
+    IT("Addestra con viste prospettiche estratte da foto fisheye."),
+    NL("Train met perspectiefbeelden uit fisheye-foto's."),
+    RU("Обучает по перспективным видам из fisheye-снимков."),
+    TR("Balık gözü fotoğraflardan alınan perspektiflerle eğitir."));
+
 struct PresetText {
     const char* name;
     const Msg* label;
@@ -424,6 +448,7 @@ inline constexpr PresetText kPresetText[] = {
     {"meshing",           &preset_meshing,           &preset_meshing_help},
     {"2dgs",              &preset_2dgs,              &preset_2dgs_help},
     {"lidar",             &preset_lidar,             &preset_lidar_help},
+    {"lidar-pinhole",     &preset_lidar_pinhole,     &preset_lidar_pinhole_help},
     // hidden by default, uncomment to enable
    //  {"academic-baseline", &preset_academic_baseline, &preset_academic_baseline_help},
 };
