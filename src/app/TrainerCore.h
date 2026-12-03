@@ -288,6 +288,8 @@ public:
     // from before the partition cut it down: what the region masks project.
     std::vector<double> roi_cloud;
     std::vector<uint8_t> roi_cloud_inside;
+    struct LccMasks;
+    std::shared_ptr<const LccMasks> lcc_masks;
     // Reads --roi-region into `roi`, writing back the file it picked.
     void load_region();
     RegionCameras build_region_cameras() const;

@@ -24,6 +24,7 @@
 #include "data/ScenePartition.h"
 #include "data/SceneTransform.h"
 #include "external/stb_image.h"
+#include "external/stb_image_write.h"
 
 #include <algorithm>
 #include <array>
@@ -265,6 +266,10 @@ void check_lcc_partition() {
               loaded.frame_label == p.frame_label && loaded.part_points == p.part_points &&
               loaded.point_label == p.point_label && loaded.ring == p.ring,
           "LCC partition file preserves bounds, frames and seed ownership");
+    check(loaded.lcc_mask_geometry.voxel_size == p.lcc_mask_geometry.voxel_size &&
+              loaded.lcc_mask_geometry.centers == p.lcc_mask_geometry.centers &&
+              !loaded.lcc_mask_geometry.centers.empty(),
+          "LCC partition file preserves the geometry used for training masks");
     ParsedDataset part_data = ds;
     PartitionApplied applied;
     check(apply_partition(part_data, loaded, right, applied) &&
@@ -578,8 +583,53 @@ void check_lcc_lidar_partition() {
               loaded.point_label.size() == (size_t)ds.points.num() && apply_partition(ds, loaded, 0, applied) &&
               ds.points.xyz == points,
           "LCC saves the LiDAR options and applies the original training seed table without the scan");
+    check(lcc_training_mask_geometry(ds, loaded, {}).centers == custom.lcc_mask_geometry.centers,
+          "LCC training masks retain the partition's LiDAR voxels after removing the scan");
     fs::remove(file);
     fs::remove(fs::path(file).replace_extension(".bin"));
+}
+
+void check_lcc_training_masks() {
+    using namespace spirula;
+    ParsedDataset ds;
+    ds.num_cameras = 1;
+    ds.widths = {400};
+    ds.heights = {200};
+    ds.intrins = {200, 200, 200, 100};
+    ds.c2w = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    ds.center = {10, 20, 30};
+    LccMaskGeometry geometry{0.2, {{9, 20, 26}, {10, 20, 26}, {11, 20, 26}, {8, 20, 22}, {9.5, 20, 28}}};
+    SpatialPart left{{{8.5, 19, 25}, {10, 21, 27}}, 0.1};
+    SpatialPart right{{{10, 19, 25}, {11.5, 21, 27}}, 0.1};
+    const fs::path dir = fs::temp_directory_path() / "spirula_lcc_training_masks_test";
+    ScenePartition partition;
+    partition.num_parts = 2;
+    partition.spatial_parts = {left, right};
+    fs::create_directories(dir);
+    std::vector<uint8_t> original(100 * 50, 255);
+    original[25 * 100 + 62] = 0;
+    ds.mask_filenames = {(dir / "source.png").string()};
+    check(stbi_write_png(ds.mask_filenames[0].c_str(), 100, 50, 1, original.data(), 100) != 0,
+          "LCC test writes the source mask");
+    const auto left_mask = write_lcc_training_masks(ds, geometry, left, *partition.training_region(0),
+                                                    2.0, {}, (dir / "left").string(), false, nullptr);
+    const auto right_mask = write_lcc_training_masks(ds, geometry, right, *partition.training_region(1),
+                                                     2.0, {}, (dir / "right").string(), false, nullptr);
+    int w = 0, h = 0, channels = 0;
+    stbi_uc* a = stbi_load(left_mask[0].c_str(), &w, &h, &channels, 1);
+    const bool left_ok = a && w == 100 && h == 50 && a[25 * w + 50] && !a[25 * w + 37] && !a[25 * w + 62];
+    stbi_uc* b = stbi_load(right_mask[0].c_str(), &w, &h, &channels, 1);
+    const bool right_ok = b && w == 100 && h == 50 && b[25 * w + 50] && !b[25 * w + 37] &&
+                          !b[25 * w + 62] && b[25 * w + 63] && !b[0];
+    check(left_ok && right_ok, "LCC training masks share the seam, reject occluded voxels and keep the source mask");
+    stbi_image_free(a);
+    stbi_image_free(b);
+    fs::remove(left_mask[0]);
+    fs::remove(right_mask[0]);
+    fs::remove(ds.mask_filenames[0]);
+    fs::remove(dir / "left");
+    fs::remove(dir / "right");
+    fs::remove(dir);
 }
 
 }  // namespace
@@ -594,6 +644,7 @@ int main(int argc, char** argv) {
         check_lcc_track_filter();
         check_lcc_robust_bounds();
         check_lcc_lidar_partition();
+        check_lcc_training_masks();
         return g_failures != 0;
     }
     if (argc == 4 && std::string(argv[1]) == "--camera-metadata") {
@@ -663,6 +714,7 @@ int main(int argc, char** argv) {
     check_lcc_track_filter();
     check_lcc_robust_bounds();
     check_lcc_lidar_partition();
+    check_lcc_training_masks();
     const Corridor corr = make_corridor(60, 40, 5);
     const ParsedDataset& ds = corr.ds;
 

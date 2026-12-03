@@ -9,6 +9,7 @@
 #include "data/SparseEdit.h"
 
 #include <atomic>
+#include <array>
 #include <cstdint>
 #include <exception>
 #include <functional>
@@ -102,6 +103,11 @@ struct SpatialPart {
     bool owns(const double xyz[3]) const;
 };
 
+struct LccMaskGeometry {
+    double voxel_size = 0;
+    std::vector<std::array<double, 3>> centers;
+};
+
 struct ScenePartition {
     int num_parts = 0;
     CovisibilitySource source = CovisibilitySource::Proximity;
@@ -122,6 +128,7 @@ struct ScenePartition {
     std::shared_ptr<LabelField> field;
     std::vector<float> frame_centers;
     std::vector<SpatialPart> spatial_parts;
+    LccMaskGeometry lcc_mask_geometry;
 
     bool empty() const { return num_parts == 0; }
     bool filters_seed_points() const {

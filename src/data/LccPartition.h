@@ -5,6 +5,7 @@
 #include <array>
 #include <bitset>
 #include <filesystem>
+#include <optional>
 
 namespace spirula {
 
@@ -65,5 +66,12 @@ private:
 void partition_lcc(const ParsedDataset& ds, const SparseStats* tracks, ScenePartition& part,
                    const PartitionLog& log, const std::atomic<bool>* cancel,
                    LccLidarCache* lidar_cache, LccProjectionDebug* projection, const LccProjectionMasks* masks);
+
+LccMaskGeometry lcc_training_mask_geometry(const ParsedDataset& ds, const ScenePartition& part,
+                                           const PartitionLog& log);
+std::vector<std::string> write_lcc_training_masks(const ParsedDataset& ds, const LccMaskGeometry& geometry,
+                                                 const SpatialPart& part, const Region& region,
+                                                 double relative_scale, std::optional<double> sky_angle,
+                                                 const std::string& dir, bool flip_existing, double* masked_share);
 
 }  // namespace spirula

@@ -1,6 +1,7 @@
 // TrainerCore.cpp -- see TrainerCore.h.
 
 #include "app/TrainerCore.h"
+#include "data/LccPartition.h"
 #include "checkpoint/RegionCameras.h"
 #include "app/ForecastTrace.h"
 #include "backend/api/BackendRuntime.h"
@@ -1007,13 +1008,23 @@ std::string train_config_error(const TrainConfig& c) {
     return {};
 }
 
+struct TrainerSession::LccMasks {
+    LccMaskGeometry geometry;
+    SpatialPart part;
+    std::optional<double> sky_angle;
+};
+
 void TrainerSession::apply_partition_config(ParsedDataset& d, const ScenePartition& p) {
     if (cfg.partition_part < 0 || cfg.partition_part >= p.num_parts)
         throw std::runtime_error(lfmt(lmsg::err_partition_part, {p.num_parts}));
     if (&d == &ds) roi = p.training_region(cfg.partition_part);
-    if (&d == &ds && (int64_t)p.point_label.size() == d.points.num()) {
-        roi_cloud.clear();
-        roi_cloud_inside.clear();
+    if (&d == &ds && cfg.roi_mask_pixels && p.options.method == PartitionMethod::Lcc && !p.spatial_parts.empty()) {
+        auto masks = std::make_shared<LccMasks>();
+        masks->geometry = lcc_training_mask_geometry(d, p, [this](const std::string& s) { log(s); });
+        masks->part = p.spatial_parts[(size_t)cfg.partition_part];
+        if (p.options.lcc_sky_ring) masks->sky_angle = p.options.lcc_sky_max_angle;
+        lcc_masks = std::move(masks);
+    } else if (&d == &ds && (int64_t)p.point_label.size() == d.points.num()) {
         if (p.spatial_parts.empty()) {
             roi_cloud = d.points.xyz;
             roi_cloud_inside.resize(p.point_label.size());
@@ -1310,6 +1321,9 @@ void TrainerSession::load_dataset() {
     pcfg.metashape_psx           = cfg.metashape_psx;
     ds = parse_dataset(cfg.data, pcfg, cfg.data_format);
     roi.reset();
+    lcc_masks.reset();
+    roi_cloud.clear();
+    roi_cloud_inside.clear();
     if (partition) apply_partition_config(ds, *partition);
     load_region();
     // `gsplat` needs seed points; without them `up` / `poses` were used.
@@ -1618,27 +1632,31 @@ void TrainerSession::setup_engine() {
     // Pixels showing only what lies outside the region train nothing the
     // merge keeps, and pull splats in front of the camera to explain them.
     if (!cfg.lidar_only && roi && cfg.roi_mask_pixels) {
-        // The partition's own labels over its whole cloud when there is one;
-        // otherwise the region asked about the part's seed points.
         const double rs = cfg.relative_scale.value_or(1.0f);
-        std::vector<double> xyz = roi_cloud.empty() ? ds.points.xyz : roi_cloud;
-        std::vector<uint8_t> inside = roi_cloud_inside;
-        if (roi_cloud.empty()) {
-            std::vector<double> world(xyz.size());
-            for (size_t k = 0; k < world.size(); k++) world[k] = xyz[k] / rs + ds.center[k % 3];
-            inside.resize(xyz.size() / 3);
-            roi->contains_many(world.data(), (int64_t)inside.size(), inside.data());
-        } else {
-            for (double& v : xyz) v *= rs;
-        }
         if (!has_mask) ds.mask_filenames.clear();
         double share = 0;
-        Sim3 to_region;
-        to_region.s = 1.0 / rs;
-        for (int r = 0; r < 3; r++) to_region.t[r] = ds.center[(size_t)r];
-        ds.mask_filenames = write_region_masks(ds, xyz.data(), (int64_t)inside.size(), inside.data(),
-                                               (out_dir / "roi_masks").string(), cfg.flip_mask, &share,
-                                               roi.get(), to_region);
+        const auto dir = (out_dir / "roi_masks").u8string();
+        if (lcc_masks) {
+            const auto sky_angle = cfg.roi_region == "off" ? lcc_masks->sky_angle : std::nullopt;
+            ds.mask_filenames = write_lcc_training_masks(ds, lcc_masks->geometry, lcc_masks->part, *roi,
+                                                         rs, sky_angle, dir, cfg.flip_mask, &share);
+        } else {
+            std::vector<double> xyz = roi_cloud.empty() ? ds.points.xyz : roi_cloud;
+            std::vector<uint8_t> inside = roi_cloud_inside;
+            if (roi_cloud.empty()) {
+                std::vector<double> world(xyz.size());
+                for (size_t k = 0; k < world.size(); k++) world[k] = xyz[k] / rs + ds.center[k % 3];
+                inside.resize(xyz.size() / 3);
+                roi->contains_many(world.data(), (int64_t)inside.size(), inside.data());
+            } else {
+                for (double& v : xyz) v *= rs;
+            }
+            Sim3 to_region;
+            to_region.s = 1.0 / rs;
+            for (int r = 0; r < 3; r++) to_region.t[r] = ds.center[(size_t)r];
+            ds.mask_filenames = write_region_masks(ds, xyz.data(), (int64_t)inside.size(), inside.data(),
+                                                   dir, cfg.flip_mask, &share, roi.get(), to_region);
+        }
         has_mask = true;
         char pct[16];
         std::snprintf(pct, sizeof pct, "%.0f", 100.0 * share);

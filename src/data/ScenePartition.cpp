@@ -1592,7 +1592,8 @@ void write_partition(const ScenePartition& p, const std::string& json_path,
 
     std::string bin;
     bin.append(kBinMagic, 4);
-    put(bin, (uint32_t)(p.spatial_parts.empty() ? 2 : 3));
+    const bool save_voxels = !p.spatial_parts.empty() && !p.lcc_mask_geometry.centers.empty();
+    put(bin, (uint32_t)(p.spatial_parts.empty() ? 2 : save_voxels ? 4 : 3));
     if (p.spatial_parts.empty()) {
         if (p.field) p.field->write(bin);
         else LabelField().write(bin);
@@ -1606,6 +1607,12 @@ void write_partition(const ScenePartition& p, const std::string& json_path,
     for (int k = 0; k < p.num_parts; k++) {
         put(bin, (uint64_t)p.part_points[(size_t)k].size());
         for (int64_t i : p.part_points[(size_t)k]) put(bin, (uint32_t)i);
+    }
+    if (save_voxels) {
+        put(bin, p.lcc_mask_geometry.voxel_size);
+        put(bin, (uint64_t)p.lcc_mask_geometry.centers.size());
+        for (const auto& xyz : p.lcc_mask_geometry.centers)
+            for (double value : xyz) put(bin, value);
     }
     write_file((jp.parent_path() / bin_name).string(), bin);
 
@@ -1771,7 +1778,7 @@ ScenePartition read_partition(const std::string& json_path, std::string* dataset
         throw std::runtime_error(bin_name + " is not a partition table");
     at = 4;
     uint32_t version = 0;
-    if (!get(bin, at, version) || version != (spatial ? 3u : 2u))
+    if (!get(bin, at, version) || (spatial ? (version != 3 && version != 4) : version != 2))
         throw std::runtime_error(bin_name + ": unsupported version; compute the partition again");
     if (!spatial) {
         size_t used = 0;
@@ -1810,6 +1817,19 @@ ScenePartition read_partition(const std::string& json_path, std::string* dataset
             p.part_points[k][(size_t)i] = v;
         }
         at += n * 4;
+    }
+    if (version == 4) {
+        auto& geometry = p.lcc_mask_geometry;
+        uint64_t n = 0;
+        if (!get(bin, at, geometry.voxel_size) || !std::isfinite(geometry.voxel_size) ||
+            geometry.voxel_size <= 0 || !get(bin, at, n) || n == 0 ||
+            n > (bin.size() - at) / (3 * sizeof(double)))
+            throw std::runtime_error(bin_name + ": invalid LCC mask geometry");
+        geometry.centers.resize((size_t)n);
+        for (auto& xyz : geometry.centers)
+            for (double& v : xyz)
+                if (!get(bin, at, v) || !std::isfinite(v))
+                    throw std::runtime_error(bin_name + ": invalid LCC mask voxel");
     }
     return p;
 }

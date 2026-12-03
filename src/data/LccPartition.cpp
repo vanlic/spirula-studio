@@ -1,9 +1,13 @@
 #include "data/LccPartition.h"
 
 #include "core/CameraModel.h"
+#include "core/DistanceTransform.h"
+#include "core/ImageOrient.h"
+#include "data/MaskDecode.h"
 #include "data/PointCloudFile.h"
 #include "data/RegionMesh.h"
 #include "data/SceneProjection.h"
+#include "external/stb_image_write.h"
 
 #include <algorithm>
 #include <array>
@@ -210,6 +214,46 @@ std::vector<Voxel> make_voxels(const double* xyz, const SeedRows& seeds, const d
     voxels.reserve(grid.size());
     for (const auto& entry : grid) voxels.push_back(entry.second);
     return voxels;
+}
+
+struct VoxelizedScene {
+    Aabb bounds;
+    double size;
+    std::vector<Voxel> voxels;
+};
+
+VoxelizedScene voxelize_scene(const ParsedDataset& ds, SeedRows& seeds, const PartitionOptions& opt,
+                              LccLidarCache* cache, const PartitionLog& log, const std::atomic<bool>* cancel) {
+    Aabb bounds = bound_points(ds.points.xyz.data(), seeds, opt.lcc_robust_bounds, "seed points", log, cancel);
+    SeedRows lidar_rows{0, {}};
+    const double* xyz = ds.points.xyz.data();
+    const SeedRows* rows = &seeds;
+    LccLidarCache local_cache;
+    const bool use_lidar = !opt.lcc_lidar_cloud.empty();
+    if (use_lidar) {
+        const auto& lidar = (cache ? *cache : local_cache).sample(ds, opt, log, cancel);
+        lidar_rows.count = (int64_t)(lidar.size() / 3);
+        xyz = lidar.data();
+        rows = &lidar_rows;
+        bounds = bound_points(xyz, lidar_rows, opt.lcc_robust_bounds, "LiDAR points", log, cancel);
+    }
+    const double extent = std::max({bounds.hi[0] - bounds.lo[0], bounds.hi[1] - bounds.lo[1],
+                                    bounds.hi[2] - bounds.lo[2]});
+    const double size = opt.lcc_voxel_size > 0 ? opt.lcc_voxel_size : extent / 256.0;
+    if (!(size > 0) || !std::isfinite(extent) || !std::isfinite(extent + size))
+        throw std::runtime_error("partition: LCC cannot determine a voxel size for this cloud");
+    const double centered_origin[3] = {0, 0, 0};
+    return {bounds, size, make_voxels(xyz, *rows, use_lidar ? centered_origin : bounds.lo,
+                                     size, opt.max_projected_points, cancel)};
+}
+
+LccMaskGeometry mask_geometry(const std::vector<Voxel>& voxels, double size, const ParsedDataset& ds) {
+    LccMaskGeometry geometry{size, {}};
+    geometry.centers.reserve(voxels.size());
+    for (const Voxel& voxel : voxels)
+        geometry.centers.push_back({voxel.center[0] + ds.center[0], voxel.center[1] + ds.center[1],
+                                    voxel.center[2] + ds.center[2]});
+    return geometry;
 }
 
 ImageCoverage rasterize(const FrameView& view, const std::vector<Voxel>& voxels, double size,
@@ -542,7 +586,8 @@ struct SkyPrism {
 
 void estimate_sky_coverage(const ParsedDataset& ds, const std::vector<SpatialPart>& parts,
                            const LccProjectionMasks* masks, double max_angle,
-                           std::vector<ImageCoverage>& images, const std::atomic<bool>* cancel) {
+                            std::vector<ImageCoverage>& images, const std::atomic<bool>* cancel,
+                            std::vector<LccRasterMask>* sky_pixels = nullptr) {
     const Direction up = ds.gauge_oriented ? Direction{0, 0, 1} :
         Direction{ds.normalized_rotation[6], ds.normalized_rotation[7], ds.normalized_rotation[8]};
     // The projected box footprint has edge normals up × each box axis.
@@ -611,8 +656,10 @@ void estimate_sky_coverage(const ParsedDataset& ds, const std::vector<SpatialPar
                 const Direction ground_ray = project_ground(ray);
                 for (size_t k : candidates) {
                     const SkyPrism& prism = prisms[k];
-                    if (prism.hit(origin, ground_ray, std::max(0.0, (prism.roof - height) / rise)))
+                    if (prism.hit(origin, ground_ray, std::max(0.0, (prism.roof - height) / rise))) {
                         ++sky.part_pixels[k];
+                        if (sky_pixels) (*sky_pixels)[(size_t)i].set(at);
+                    }
                 }
             }
         }
@@ -785,6 +832,190 @@ const std::vector<double>& LccLidarCache::sample(const ParsedDataset& ds, const 
     return _sample;
 }
 
+LccMaskGeometry lcc_training_mask_geometry(const ParsedDataset& ds, const ScenePartition& part,
+                                           const PartitionLog& log) {
+    if (!part.lcc_mask_geometry.centers.empty()) return part.lcc_mask_geometry;
+
+    PartitionOptions opt = part.options;
+    std::error_code ec;
+    if (!opt.lcc_lidar_cloud.empty() && !std::filesystem::is_regular_file(
+            std::filesystem::u8path(opt.lcc_lidar_cloud), ec)) {
+        if (log) log("LCC: saved partition has no voxels and its LiDAR is unavailable; using dataset seed points");
+        opt.lcc_lidar_cloud.clear();
+    }
+    SeedRows seeds{ds.points.num(), {}};
+    if (part.filters_seed_points() && part.point_label.size() == (size_t)seeds.count) {
+        for (int64_t i = 0; i < seeds.count; ++i)
+            if (part.point_label[(size_t)i] >= 0) seeds.kept.push_back(i);
+        seeds.count = (int64_t)seeds.kept.size();
+        opt.lcc_robust_bounds = !opt.lcc_lidar_cloud.empty() && opt.lcc_robust_bounds;
+    }
+    auto scene = voxelize_scene(ds, seeds, opt, nullptr, log, nullptr);
+    return mask_geometry(scene.voxels, scene.size, ds);
+}
+
+std::vector<std::string> write_lcc_training_masks(const ParsedDataset& ds, const LccMaskGeometry& geometry,
+                                                 const SpatialPart& part, const Region& region,
+                                                 double relative_scale, std::optional<double> sky_angle,
+                                                 const std::string& dir, bool flip_existing, double* masked_share) {
+    constexpr int kMaskScale = 4;
+    const size_t n = (size_t)ds.num_cameras;
+    const double size = geometry.voxel_size * relative_scale;
+    if (!(size > 0) || geometry.centers.empty()) throw std::runtime_error("LCC: missing training mask voxels");
+    std::vector<Voxel> voxels;
+    voxels.reserve(geometry.centers.size());
+    std::vector<uint8_t> inside(geometry.centers.size());
+    std::vector<double> world;
+    world.reserve(geometry.centers.size() * 3);
+    for (const auto& xyz : geometry.centers) {
+        world.insert(world.end(), xyz.begin(), xyz.end());
+        voxels.push_back({{(xyz[0] - ds.center[0]) * relative_scale,
+                           (xyz[1] - ds.center[1]) * relative_scale,
+                           (xyz[2] - ds.center[2]) * relative_scale}, 0});
+    }
+    region.contains_many(world.data(), (int64_t)inside.size(), inside.data());
+    std::vector<ImageCoverage> images(n);
+    LccProjectionMasks masks;
+    masks.frames.resize(n);
+    masks.apertures.resize(n);
+    std::vector<std::string> paths(n), errors(n);
+#pragma omp parallel
+    {
+        std::vector<int> counts(voxels.size());
+#pragma omp for schedule(dynamic, 4)
+        for (int64_t i = 0; i < ds.num_cameras; ++i) {
+            try {
+                const size_t row = (size_t)i;
+                const auto view = frame_view(ds, i);
+                const auto [w, h] = lcc_raster_dimensions(view.cam.width, view.cam.height);
+                if (w == 0) throw std::runtime_error("LCC: invalid training mask camera size");
+                const int turns = ds.exif_quarter_turns.empty() ? 0 : ds.exif_quarter_turns[row];
+                std::vector<uint8_t> valid;
+                if (!ds.mask_filenames.empty() && !ds.mask_filenames[row].empty()) {
+                    valid.resize((size_t)w * h);
+                    decode_mask_into(ds.mask_filenames[row], h, w, flip_existing, 0, valid.data(), turns);
+                } else if (lcc_is_fisheye(view.cam.model)) {
+                    const double radius = 0.5 * std::min(view.cam.width, view.cam.height);
+                    valid = lcc_raster_aperture(w, h, 0.5, 0.5, radius / view.cam.width, radius / view.cam.height);
+                }
+                if (!valid.empty()) {
+                    auto bits = std::make_shared<LccRasterMask>();
+                    for (size_t k = 0; k < valid.size(); ++k) (*bits)[k] = valid[k] != 0;
+                    masks.frames[row] = std::move(bits);
+                    if (ds.mask_filenames.empty() || ds.mask_filenames[row].empty())
+                        masks.apertures[row] = masks.frames[row];
+                }
+                auto image = rasterize(view, voxels, size, counts, nullptr, masks.frames[row].get(),
+                                       sky_angle.has_value());
+                const auto outside = [&](const auto& cell) { return !inside[(size_t)cell.first]; };
+                image.cells.erase(std::remove_if(image.cells.begin(), image.cells.end(), outside), image.cells.end());
+                if (image.cells.empty() && lcc_is_fisheye(view.cam.model)) {
+                    auto patch = rasterize_fisheye_budget(view, voxels, size, counts, nullptr, masks.frames[row].get());
+                    patch.cells.erase(std::remove_if(patch.cells.begin(), patch.cells.end(), outside), patch.cells.end());
+                    image.cells = std::move(patch.cells);
+                }
+                images[row] = std::move(image);
+            } catch (const std::exception& e) {
+                errors[(size_t)i] = e.what();
+            }
+        }
+    }
+    for (const std::string& error : errors)
+        if (!error.empty()) throw std::runtime_error(error);
+
+    std::vector<LccRasterMask> sky_pixels;
+    if (sky_angle) {
+        sky_pixels.resize(n);
+        SpatialPart centered = part;
+        for (int axis = 0; axis < 3; ++axis) {
+            centered.core.lo[axis] = (part.core.lo[axis] - ds.center[axis]) * relative_scale;
+            centered.core.hi[axis] = (part.core.hi[axis] - ds.center[axis]) * relative_scale;
+        }
+        estimate_sky_coverage(ds, {centered}, &masks, *sky_angle, images, nullptr, &sky_pixels);
+    }
+
+    std::filesystem::create_directories(std::filesystem::u8path(dir));
+    uint64_t kept = 0, total = 0;
+#pragma omp parallel for schedule(dynamic, 4) reduction(+ : kept, total)
+    for (int64_t i = 0; i < ds.num_cameras; ++i) {
+        try {
+            const size_t row = (size_t)i;
+            const auto view = frame_view(ds, i);
+            const auto& image = images[row];
+            const int turns = ds.exif_quarter_turns.empty() ? 0 : ds.exif_quarter_turns[row];
+            const int w = (view.cam.width + kMaskScale - 1) / kMaskScale;
+            const int h = (view.cam.height + kMaskScale - 1) / kMaskScale;
+            const int stride = w + 1;
+            std::vector<int> changes((size_t)(h + 1) * stride);
+            const double sx = (double)w / view.cam.width, sy = (double)h / view.cam.height;
+            for (const auto& cell : image.cells) {
+                double pixel[2], depth;
+                if (!frame_sees(view, voxels[(size_t)cell.first].center.data(), pixel, &depth)) continue;
+                const double extent = 0.5 * size / depth;
+                const double rx = std::max(0.5, std::abs(view.cam.fx) * extent * sx);
+                const double ry = std::max(0.5, std::abs(view.cam.fy) * extent * sy);
+                const double x = pixel[0] * sx, y = pixel[1] * sy;
+                const int x0 = (int)std::clamp(std::floor(x - rx), 0.0, (double)(w - 1));
+                const int x1 = (int)std::clamp(std::ceil(x + rx), 1.0, (double)w);
+                const int y0 = (int)std::clamp(std::floor(y - ry), 0.0, (double)(h - 1));
+                const int y1 = (int)std::clamp(std::ceil(y + ry), 1.0, (double)h);
+                ++changes[(size_t)y0 * stride + x0];
+                --changes[(size_t)y0 * stride + x1];
+                --changes[(size_t)y1 * stride + x0];
+                ++changes[(size_t)y1 * stride + x1];
+            }
+            std::vector<uint8_t> keep((size_t)w * h);
+            for (int y = 0; y < h; ++y) {
+                int run = 0;
+                for (int x = 0; x < w; ++x) {
+                    int& coverage = changes[(size_t)y * stride + x];
+                    run += coverage;
+                    coverage = run + (y > 0 ? changes[(size_t)(y - 1) * stride + x] : 0);
+                    keep[(size_t)y * w + x] = coverage > 0;
+                }
+            }
+            const float edge = std::max(1.0f, std::ceil(0.003f * std::min(w, h)));
+            edt::apply_mask_boundary_offset_in_place(keep.data(), h, w, edge);
+            const auto* aperture = masks.apertures.empty() ? nullptr : masks.apertures[row].get();
+            std::vector<uint8_t> existing;
+            if (!ds.mask_filenames.empty() && !ds.mask_filenames[row].empty()) {
+                existing.resize(keep.size());
+                decode_mask_into(ds.mask_filenames[row], h, w, flip_existing, 0, existing.data(), turns);
+            }
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x) {
+                    const size_t at = (size_t)y * w + x;
+                    const size_t cell = (size_t)(y * image.rows / h) * image.cols + x * image.cols / w;
+                    const bool sky = !sky_pixels.empty() && sky_pixels[row][cell];
+                    const bool valid = (!aperture || (*aperture)[cell]) && (existing.empty() || existing[at]);
+                    const bool keep_pixel = valid && (keep[at] || sky);
+                    kept += keep_pixel;
+                    keep[at] = (keep_pixel != flip_existing) ? 255 : 0;
+                }
+            total += keep.size();
+            char name[32];
+            std::snprintf(name, sizeof name, "%06lld.png", (long long)i);
+            paths[row] = (std::filesystem::u8path(dir) / name).u8string();
+            int out_w = w, out_h = h;
+            if (turns != 0) {
+                std::vector<uint8_t> raw(keep.size());
+                orient_pixels(keep.data(), w, h, 1, -turns, false, raw.data());
+                keep.swap(raw);
+                oriented_size(turns, out_w, out_h);
+            }
+            if (!stbi_write_png(paths[row].c_str(), out_w, out_h, 1, keep.data(), out_w))
+                throw std::runtime_error("cannot write LCC mask " + paths[row]);
+        } catch (const std::exception& e) {
+            errors[(size_t)i] = e.what();
+        }
+    }
+    for (const std::string& error : errors)
+        if (!error.empty()) throw std::runtime_error(error);
+    if (kept == 0) throw std::runtime_error("LCC: training block masks exclude all pixels");
+    if (masked_share) *masked_share = double(total - kept) / total;
+    return paths;
+}
+
 void partition_lcc(const ParsedDataset& ds, const SparseStats* tracks, ScenePartition& p,
                    const PartitionLog& log, const std::atomic<bool>* cancel,
                    LccLidarCache* lidar_cache, LccProjectionDebug* projection, const LccProjectionMasks* masks) {
@@ -830,26 +1061,7 @@ void partition_lcc(const ParsedDataset& ds, const SparseStats* tracks, ScenePart
         (!ds.camera_distortions.empty() && ds.camera_distortions.size() != n) ||
         (!ds.dist_coeffs.empty() && ds.dist_coeffs.size() != 8 * n))
         throw std::runtime_error("partition: LCC needs calibrated cameras");
-    Aabb bounds = bound_points(ds.points.xyz.data(), seeds, opt.lcc_robust_bounds,
-                               "seed points", log, cancel);
-    SeedRows lidar_rows{0, {}};
-    const double* lidar_xyz = nullptr;
-    LccLidarCache local_cache;
-    if (use_lidar) {
-        const auto& lidar = (lidar_cache ? *lidar_cache : local_cache).sample(ds, opt, log, cancel);
-        lidar_rows.count = (int64_t)(lidar.size() / 3);
-        lidar_xyz = lidar.data();
-        bounds = bound_points(lidar_xyz, lidar_rows, opt.lcc_robust_bounds, "LiDAR points", log, cancel);
-    }
-    const double extent = std::max({bounds.hi[0] - bounds.lo[0], bounds.hi[1] - bounds.lo[1],
-                                    bounds.hi[2] - bounds.lo[2]});
-    const double size = opt.lcc_voxel_size > 0 ? opt.lcc_voxel_size : extent / 256.0;
-    if (!(size > 0) || !std::isfinite(extent) || !std::isfinite(extent + size))
-        throw std::runtime_error("partition: LCC cannot determine a voxel size for this cloud");
-    const double centered_origin[3] = {0, 0, 0};
-    std::vector<Voxel> voxels = use_lidar
-        ? make_voxels(lidar_xyz, lidar_rows, centered_origin, size, opt.max_projected_points, cancel)
-        : make_voxels(ds.points.xyz.data(), seeds, bounds.lo, size, opt.max_projected_points, cancel);
+    auto [bounds, size, voxels] = voxelize_scene(ds, seeds, opt, lidar_cache, log, cancel);
     std::vector<ImageCoverage> images(n);
     const bool has_fisheye = std::any_of(ds.camera_models.begin(), ds.camera_models.end(), lcc_is_fisheye);
     std::vector<ImageCoverage> patch_images(has_fisheye ? n : 0);
@@ -907,6 +1119,7 @@ void partition_lcc(const ParsedDataset& ds, const SparseStats* tracks, ScenePart
         estimate_sky_coverage(ds, p.spatial_parts, masks, opt.lcc_sky_max_angle, images, cancel);
     }
     auto voxel_parts = assign_training_data(ds, seeds, voxels, images, patch_images, p, log, cancel);
+    p.lcc_mask_geometry = mask_geometry(voxels, size, ds);
     for (SpatialPart& block : p.spatial_parts)
         for (int axis = 0; axis < 3; ++axis) {
             block.core.lo[axis] += ds.center[(size_t)axis];

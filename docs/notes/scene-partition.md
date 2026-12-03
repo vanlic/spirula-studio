@@ -393,7 +393,7 @@ matches the full model.
    splats explained still had to be explained, and the parts grew splats in
    front of their cameras to do it (-2 dB after the merge, table above).
    What does work is not supervising those pixels at all: with
-   `--roi-mask-pixels` (on) the trainer projects the partition's whole seed
+    `--roi-mask-pixels` (on) the trainer normally projects the partition's whole seed
    cloud into each training image, labels every quarter-resolution cell by
    the nearest point over a footprint that grows as points come closer (so a
    sparse near floor still hides what lies behind it), fills holes from
@@ -401,7 +401,11 @@ matches the full model.
    (the sky past a bounded region does not), widens what is inside by a margin
    so the seam stays supervised, ANDs any existing mask, and writes the
    result under `<run>/roi_masks/` (`write_region_masks`). On Dataset A a
-   third of the pixels drop out.
+    third of the pixels drop out. LCC projects each block's visible voxels
+    inside its expanded region into its selected views, preserving shared
+    geometry in the overlap. It merges the projected footprints with the
+    sky-ring coverage when enabled, intersects with the existing mask, and
+    writes the result to the same `roi_masks/` directory.
    `region_parity` holds the device test to the host mirror. The region is
    in the dataset's frame and the splats in the training frame
    (`relative_scale * (p - center)`), so `setup_region` moves the compiled
@@ -417,9 +421,13 @@ matches the full model.
 - BIN: `SSPT` v2, then the `LabelField` (`SSLF` v1 for directional fields, v2 for Euclidean fields: seeds [n,4] and BVH
   nodes [m,8] as floats), the camera centres [N,3], then u8 owner per seed
   point in file order, then per part a u64 count and u32 point indices.
-- LCC writes `SSPT` v3 with the same point tables, zero camera centres
-  and no label field. JSON stores each `core_box` (three lower then
-  three upper coordinates), `overlap` and `gpixels`.
+- LCC writes `SSPT` v4 with the same point tables, zero camera centres
+  and no label field. It appends an f64 voxel edge, a u64 voxel count and
+  the voxel centres as f64 XYZ in dataset coordinates. Training uses this
+  geometry for masks, including when the original scan is unavailable. For
+  v3, the trainer rebuilds the voxels from the scan or the dataset seed cloud.
+  JSON stores each `core_box` (three lower then three upper coordinates),
+  `overlap` and `gpixels`.
 
 The trainer uses the frame lists, point tables and the part's ROI. The
 merge queries the label field or the LCC split planes. A run's `config.json` carries `partition` and
