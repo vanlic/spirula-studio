@@ -52,6 +52,20 @@ constexpr int64_t kMinPercentileSeeds = 101;  // One sample per 1% tail with the
 constexpr double kLidarLasFraction = 0.03;
 constexpr double kLidarPlyFraction = 0.2;
 
+// Lixel L2 Pro patch_config_v2, measured in COLMAP camera coordinates. See docs/notes/scene-partition.md.
+constexpr int kPatchSize = 1024;
+constexpr double kPatchRotations[][9] = {
+    {0.707106339925, 0.408249121811, 0.577350221770,
+    -0.000000865842, 0.816496504237, -0.577350377647,
+    -0.707107222447, 0.408247612498, 0.577350208152},
+    {0.707106781187, 0.408248394427, 0.577350195676,
+    -0.707106781187, 0.408248394427, 0.577350195676,
+     0.0, -0.816496476964, 0.577350416216},
+    {0.707106339925, -0.408249121811, -0.577350221770,
+     0.000000865842, 0.816496504237, -0.577350377647,
+     0.707107222447, 0.408247612498, 0.577350208152},
+};
+
 struct Voxel {
     std::array<double, 3> center;
     double load = 0;
@@ -257,6 +271,46 @@ ImageCoverage rasterize(const FrameView& view, const std::vector<Voxel>& voxels,
     }
     if (pixel_voxel) *pixel_voxel = std::move(owner);
     return result;
+}
+
+ImageCoverage rasterize_fisheye_budget(const FrameView& source, const std::vector<Voxel>& voxels,
+                                        double size, std::vector<int>& counts,
+                                        const std::atomic<bool>* cancel, const LccRasterMask* mask) {
+    ImageCoverage budget;
+    const auto [cols, rows] = lcc_raster_dimensions(source.cam.width, source.cam.height);
+    if (cols == 0 || (mask && mask->none())) return budget;
+    for (const auto& rotation : kPatchRotations) {
+        if (cancel && cancel->load(std::memory_order_relaxed)) return {};
+        FrameView view{};
+        std::copy_n(source.t, 3, view.t);
+        view.cam.width = view.cam.height = kPatchSize;
+        view.cam.fx = view.cam.fy = view.cam.cx = view.cam.cy = kPatchSize * 0.5;
+        for (int row = 0; row < 3; ++row)
+            for (int axis = 0; axis < 3; ++axis)
+                view.R[row * 3 + axis] = rotation[row * 3] * source.R[axis] +
+                    rotation[row * 3 + 1] * source.R[3 + axis] + rotation[row * 3 + 2] * source.R[6 + axis];
+
+        LccRasterMask patch_mask;
+        for (int y = 0; y < kLccRasterSize; ++y) {
+            const double v = (y + 0.5) * (2.0 / kLccRasterSize) - 1.0;
+            for (int x = 0; x < kLccRasterSize; ++x) {
+                const double u = (x + 0.5) * (2.0 / kLccRasterSize) - 1.0;
+                double ray[3], pixel[2];
+                for (int axis = 0; axis < 3; ++axis)
+                    ray[axis] = rotation[axis] * u + rotation[axis + 3] * v + rotation[axis + 6];
+                if (!camhost::ray_in_frame(source.cam, ray, pixel)) continue;
+                const int col = std::min(cols - 1, (int)(pixel[0] * cols / source.cam.width));
+                const int row = std::min(rows - 1, (int)(pixel[1] * rows / source.cam.height));
+                if (!mask || (*mask)[(size_t)row * cols + col])
+                    patch_mask.set((size_t)y * kLccRasterSize + x);
+            }
+        }
+        const ImageCoverage patch = rasterize(view, voxels, size, counts, cancel, &patch_mask);
+        budget.valid_pixels += patch.valid_pixels;
+        if (patch.valid_pixels > 0) budget.cell_load = patch.cell_load;
+        budget.cells.insert(budget.cells.end(), patch.cells.begin(), patch.cells.end());
+    }
+    return budget;
 }
 
 struct AxisLoads {
@@ -568,14 +622,15 @@ void estimate_sky_coverage(const ParsedDataset& ds, const std::vector<SpatialPar
 
 std::vector<std::vector<int>> assign_training_data(const ParsedDataset& ds, const SeedRows& seeds,
                                                    const std::vector<Voxel>& voxels,
-                                                   const std::vector<ImageCoverage>& images, ScenePartition& p,
+                                                    const std::vector<ImageCoverage>& images,
+                                                    const std::vector<ImageCoverage>& patch_images, ScenePartition& p,
                                                    const PartitionLog& log, const std::atomic<bool>* cancel) {
     std::vector<Aabb> expanded;
     for (const SpatialPart& block : p.spatial_parts) expanded.push_back(block.expanded());
     std::vector<std::vector<int>> in_voxel(voxels.size());
     for (size_t i = 0; i < voxels.size(); ++i) {
         if (i % 4096 == 0) check_cancel(cancel);
-        if (voxels[i].load <= 0) continue;
+        if (patch_images.empty() && voxels[i].load <= 0) continue;
         for (size_t k = 0; k < expanded.size(); ++k)
             if (expanded[k].contains(voxels[i].center.data())) in_voxel[i].push_back((int)k);
     }
@@ -612,6 +667,25 @@ std::vector<std::vector<int>> assign_training_data(const ParsedDataset& ds, cons
             if (!visible) continue;
             ++frame_count[k];
             share_sum[k] += share;
+        }
+    }
+    std::vector<size_t> missing;
+    for (size_t k = 0; k < n; ++k)
+        if (best_frame[k] < 0) missing.push_back(k);
+    // Patch pixels can resolve geometry hidden by the coarser fish-eye projection.
+    if (!missing.empty()) {
+        for (size_t c = 0; c < patch_images.size(); ++c) {
+            check_cancel(cancel);
+            const auto& image = patch_images[c];
+            if (image.cells.empty()) continue;
+            count_part_pixels(image, in_voxel, coverage);
+            for (size_t k : missing) {
+                const double share = double(coverage[k]) / image.valid_pixels;
+                if (share > best_share[k]) {
+                    best_share[k] = share;
+                    best_frame[k] = (int)c;
+                }
+            }
         }
     }
     for (size_t k = 0; k < n; ++k) {
@@ -777,6 +851,8 @@ void partition_lcc(const ParsedDataset& ds, const SparseStats* tracks, ScenePart
         ? make_voxels(lidar_xyz, lidar_rows, centered_origin, size, opt.max_projected_points, cancel)
         : make_voxels(ds.points.xyz.data(), seeds, bounds.lo, size, opt.max_projected_points, cancel);
     std::vector<ImageCoverage> images(n);
+    const bool has_fisheye = std::any_of(ds.camera_models.begin(), ds.camera_models.end(), lcc_is_fisheye);
+    std::vector<ImageCoverage> patch_images(has_fisheye ? n : 0);
     if (log) log("LCC: projecting " + std::to_string(voxels.size()) + " voxels");
 #pragma omp parallel
     {
@@ -785,7 +861,10 @@ void partition_lcc(const ParsedDataset& ds, const SparseStats* tracks, ScenePart
         for (int64_t i = 0; i < ds.num_cameras; ++i) {
             if (cancel && cancel->load(std::memory_order_relaxed)) continue;
             const auto* mask = masked ? masks->frames[(size_t)i].get() : nullptr;
-            images[(size_t)i] = rasterize(frame_view(ds, i), voxels, size, counts, cancel, mask, opt.lcc_sky_ring);
+            const FrameView view = frame_view(ds, i);
+            images[(size_t)i] = rasterize(view, voxels, size, counts, cancel, mask, opt.lcc_sky_ring);
+            if (lcc_is_fisheye(view.cam.model))
+                patch_images[(size_t)i] = rasterize_fisheye_budget(view, voxels, size, counts, cancel, mask);
         }
     }
     check_cancel(cancel);
@@ -799,8 +878,9 @@ void partition_lcc(const ParsedDataset& ds, const SparseStats* tracks, ScenePart
         root.core.lo[axis] = std::nextafter(bounds.lo[axis] - size * 0.5, -infinity);
         root.core.hi[axis] = std::nextafter(bounds.hi[axis] + size * 0.5, infinity);
     }
-    for (const ImageCoverage& image : images) {
+    for (size_t c = 0; c < n; ++c) {
         check_cancel(cancel);
+        const ImageCoverage& image = has_fisheye && lcc_is_fisheye(ds.camera_models[c]) ? patch_images[c] : images[c];
         for (const auto& [voxel, count] : image.cells) {
             const double load = count * image.cell_load;
             voxels[(size_t)voxel].load += load;
@@ -826,7 +906,7 @@ void partition_lcc(const ParsedDataset& ds, const SparseStats* tracks, ScenePart
         if (log) log("LCC: estimating sky coverage for the outer ring");
         estimate_sky_coverage(ds, p.spatial_parts, masks, opt.lcc_sky_max_angle, images, cancel);
     }
-    auto voxel_parts = assign_training_data(ds, seeds, voxels, images, p, log, cancel);
+    auto voxel_parts = assign_training_data(ds, seeds, voxels, images, patch_images, p, log, cancel);
     for (SpatialPart& block : p.spatial_parts)
         for (int axis = 0; axis < 3; ++axis) {
             block.core.lo[axis] += ds.center[(size_t)axis];

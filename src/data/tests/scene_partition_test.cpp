@@ -10,6 +10,7 @@
 #include "checkpoint/RegionCameras.h"
 #include "checkpoint/SplatTransform.h"
 #include "core/BufferedFile.h"
+#include "core/Common.cuh"
 #include "core/Sha256.h"
 #include "checkpoint/SplatPly.h"
 #include "core/SphericalBeta.h"
@@ -341,6 +342,46 @@ void check_lcc_projection_masks() {
           "LCC keeps unmasked views and lowers masked pixel load");
 }
 
+void check_lcc_fisheye_budget() {
+    using namespace spirula;
+    ParsedDataset ds = make_corridor(2, 0, 1).ds;
+    ds.camera_models[0] = (int)CameraModelType::FISHEYE;
+    ds.widths[0] = ds.heights[0] = 2880;
+    const float fisheye[] = {780, 780, 1440, 1440};
+    std::copy_n(fisheye, 4, ds.intrins.begin());
+
+    // A single raster cell near the top-facing patch's centre, clear of both seams.
+    const double u = 1.0 / 128.0;
+    const double y = 10.0 * (std::sqrt(2.0 / 3.0) - 2.0 * u / std::sqrt(6.0));
+    const double z = 5.0 - 10.0 * (1.0 + 2.0 * u) / std::sqrt(3.0);
+    ds.points.xyz = {0.0, y, z};
+    ds.points.rgb = {128, 128, 128};
+    ds.c2w[12 + 3] = 0.0f;
+    ds.c2w[12 + 7] = (float)y;
+
+    PartitionOptions opt;
+    opt.method = PartitionMethod::Lcc;
+    opt.lcc_voxel_size = 0.001;
+    opt.lcc_sky_ring = false;
+    const auto full = partition_scene(ds, {}, opt);
+
+    LccProjectionMasks masks;
+    masks.frames.resize(2);
+    auto lower_half = std::make_shared<LccRasterMask>();
+    for (int i = kLccRasterSize * kLccRasterSize / 2; i < kLccRasterSize * kLccRasterSize; ++i)
+        lower_half->set((size_t)i);
+    masks.frames[0] = lower_half;
+    const auto masked = partition_scene(ds, {}, opt, {}, nullptr, nullptr, nullptr, nullptr, &masks);
+    const double added = full.spatial_parts.at(0).gpixels - masked.spatial_parts.at(0).gpixels;
+    const double cell = 1.15 * 64.0 / (uint64_t{1} << 30);
+    check(std::abs(added - cell) < 1e-12 && masked.spatial_parts.at(0).gpixels > 0,
+          "LCC fisheye uses the 1024 pixel patch weight and respects the warped mask in a mixed dataset");
+    check(full.frame_names.size() == 2 && full.frame_label.size() == 2 &&
+              !full.frames_of(0).empty() && full.frames_of(0).back() < 2 &&
+              full.frame_names == masked.frame_names,
+          "LCC fisheye keeps the original image indices");
+}
+
 void check_lcc_tight_budget() {
     using namespace spirula;
     ParsedDataset ds = make_corridor(1, 0, 1).ds;
@@ -548,6 +589,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--lcc") {
         check_lcc_partition();
         check_lcc_projection_masks();
+        check_lcc_fisheye_budget();
         check_lcc_tight_budget();
         check_lcc_track_filter();
         check_lcc_robust_bounds();
@@ -616,6 +658,7 @@ int main(int argc, char** argv) {
     check_voronoi_graph_free();
     check_lcc_partition();
     check_lcc_projection_masks();
+    check_lcc_fisheye_budget();
     check_lcc_tight_budget();
     check_lcc_track_filter();
     check_lcc_robust_bounds();

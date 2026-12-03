@@ -25,8 +25,17 @@ spirula partition split /path/to/dataset --method lcc --gpixels 16 -o partition.
 This method requires calibrated cameras and a seed cloud. It projects the
 occupied voxels of up to `--max-projected-points` sampled seeds into a coarse
 per-image depth buffer. The estimated load is 1.15 times the visible pixel
-area, scaled to each source image's resolution and divided by 2^30. This
-CPU estimate uses Spirula's camera models and point-cloud rasterization.
+area, scaled to the budget view's resolution and divided by 2^30. Perspective
+and panoramic images use their input resolution. Each fisheye image contributes
+through three 1024 × 1024 pinhole views. The budget warps the valid-pixel mask
+from the source image into each view and sums their visible areas.
+
+The fisheye layout uses the Lixel L2 Pro `patch_config_v2` geometry measured
+from an LCC Studio export. The views share the source optical centre and each
+has a 90° horizontal and vertical field of view. Their axes point 54.7356° off
+the source optical axis at azimuths 150°, −90° and 30°, measured from camera
++X toward +Y in COLMAP coordinates. The rotations in `src/data/LccPartition.cpp`
+also preserve the roll of each exported view.
 
 In the Partition panel, select an aligned LiDAR cloud (LAS, LAZ, PLY or
 E57) to build the visibility voxels and partition bounds from it. The scan
@@ -76,7 +85,9 @@ points it leaves the cloud intact, so the 1% tails have symmetric support.
 
 Training uses an expanded box for its seeds and ROI. Images with more than
 3% coarse pixel coverage in the expanded box are shared across blocks as
-needed. A block with lower coverage uses its best visible image. During
+needed. Coverage is measured on the original images. A block with lower
+coverage uses its best visible image, including the source of a fisheye
+budget view when the original projection resolves no coverage for that block. During
 merge, the internal split planes define ownership, with a centre on a
 split assigned to the upper child. Faces on the scene's outer boundary
 remain open so the merge can retain geometry beyond the seed cloud.
