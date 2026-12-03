@@ -2254,6 +2254,14 @@ std::vector<std::string> GuiApp::raw_inputs(const std::vector<std::string>& path
 
 void GuiApp::handle_drop(const std::vector<std::string>& paths) {
     std::error_code ec;
+#if defined(SS_TOOL_SFM) && defined(SS_BACKEND_VULKAN)
+    if (_screen == Screen::NewDataset && _aerial_mode && paths.size() == 1 &&
+        fs::is_directory(fs::u8path(paths.front()), ec)) {
+        if (!native_work_busy() && !_batch_active)
+            set_aerial_input(paths.front(), fs::is_regular_file(fs::u8path(paths.front()) / "aerial.json", ec));
+        return;
+    }
+#endif
     // A laser scan is an input of the dataset screen wherever it lands, and so
     // is a point-cloud PLY there or dropped with photos, videos or scans; a
     // lone one elsewhere is to be looked at.
@@ -3155,6 +3163,7 @@ const char* GuiApp::dir_key(PickAction a, FileDialog::Mode m) {
         case PickAction::SourceDataset:
         case PickAction::MeshPhotos:        return "dataset";
         case PickAction::SourceImages:
+        case PickAction::AerialPhotos:
         case PickAction::BatchSourceImages: return "photos";
         case PickAction::SourceVideo:
         case PickAction::BatchSourceVideo:  return "video";
@@ -3224,6 +3233,20 @@ void GuiApp::handle_dialog_result(const std::vector<std::string>& paths) {
     const std::string path = paths.empty() ? std::string() : paths[0];
     remember_dir(_pick_key, path);
     switch (_pick) {
+#if defined(SS_TOOL_SFM) && defined(SS_BACKEND_VULKAN)
+        case PickAction::AerialPhotos:
+            if (!path.empty()) set_aerial_input(path, false);
+            break;
+        case PickAction::AerialWorkspace:
+            if (!path.empty()) set_aerial_input(path, true);
+            break;
+        case PickAction::AerialColmap:
+            if (!path.empty()) {
+                _colmap_exe = path;
+                save_settings();
+            }
+            break;
+#endif
         case PickAction::OpenDataset:
             request_open_dataset(path);
             break;
@@ -4433,6 +4456,9 @@ bool GuiApp::dataset_busy() const {
 bool GuiApp::native_work_busy() const {
 #ifdef SS_TOOL_SFM
     if (_pose_survey.busy()) return true;
+#endif
+#if defined(SS_TOOL_SFM) && defined(SS_BACKEND_VULKAN)
+    if (_aerial.busy()) return true;
 #endif
     const TrainRunner::Phase phase = _runner.phase();
     return _dense_delete.valid() || _mesh.busy() || dataset_busy() || scan_photos_busy() ||
@@ -9263,6 +9289,137 @@ void GuiApp::draw_dataset_form(float height, bool running) {
     _ds_action_h = ImGui::GetCursorPosY() - action_y0;
 }
 
+#if defined(SS_TOOL_SFM) && defined(SS_BACKEND_VULKAN)
+void GuiApp::set_aerial_input(const std::string& path, bool workspace) {
+    if (workspace) _aerial_workspace = path;
+    else {
+        const auto folder = fs::u8path(path).lexically_normal();
+        _aerial_photos = path;
+        _aerial_workspace = (folder.parent_path() / (folder.filename().u8string() + "-aerial")).u8string();
+    }
+    _aerial_model.clear();
+    _aerial_result = CommandRunner::kNoResult;
+    const auto job = fs::u8path(_aerial_workspace) / "aerial.json";
+    std::error_code error;
+    if (fs::is_regular_file(job, error)) {
+        try {
+            const auto config = json_parse_file(job.u8string());
+            _aerial_training = app::read_aerial_training(config);
+            if (const auto* photos = config.find("photos")) _aerial_photos = photos->as_string();
+            _aerial_training_changed = false;
+        } catch (const std::exception& e) {
+            log(e.what());
+        }
+    }
+}
+
+void GuiApp::draw_aerial_reconstruction() {
+    for (const auto& line : _aerial.drain_log()) {
+        if (line.rfind("aerial stage ", 0) == 0) _aerial_stage = line.substr(13);
+        else if (line.rfind("aerial output ", 0) == 0) _aerial_model = line.substr(14);
+        log(line);
+    }
+    const int result = _aerial.take_exit_code();
+    if (result != CommandRunner::kNoResult) _aerial_result = result;
+    const bool running = _aerial.busy();
+    const auto workspace = fs::u8path(_aerial_workspace);
+    const bool can_resume = !workspace.empty() && fs::is_regular_file(workspace / "aerial.json");
+
+    ImGui::BeginDisabled(native_work_busy() || _batch_active);
+    if (ui::Button(dmsg::add_photos))
+        open_pick(PickAction::AerialPhotos, dmsg::add_photos.get(), FileDialog::Mode::Folder);
+    if (!_aerial_photos.empty()) {
+        ImGui::SameLine();
+        ui::TextWrappedRaw(_aerial_photos.c_str());
+    }
+    if (ui::Button(dmsg::output_folder))
+        open_pick(PickAction::AerialWorkspace, dmsg::output_folder.get(), FileDialog::Mode::Folder);
+    if (!_aerial_workspace.empty()) {
+        ImGui::SameLine();
+        ui::TextWrappedRaw(_aerial_workspace.c_str());
+    }
+    if (!colmap_available() || _aerial_result != CommandRunner::kNoResult) {
+        if (ui::Button(dmsg::aerial_colmap))
+            open_pick(PickAction::AerialColmap, dmsg::aerial_colmap.get(), FileDialog::Mode::File);
+    }
+    const bool training_fixed = can_resume && fs::exists(workspace / "outputs");
+    if (ui::CollapsingHeader(msg::section_training, ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::BeginDisabled(training_fixed);
+        auto& options = _aerial_training;
+        ImGui::SetNextItemWidth(px(140.0f));
+        if (ui::InputInt(fld::num_iterations, &options.steps, 100, 1000)) {
+            options.steps = std::clamp(options.steps, 0, app::AerialTraining::max_steps);
+            _aerial_training_changed = true;
+        }
+        ui::help_on_hover_disabled(dmsg::aerial_steps_help);
+        ImGui::SetNextItemWidth(px(140.0f));
+        _aerial_training_changed |= ui::SliderInt(fld::sh_degree, &options.sh_degree, 0, ColorBasis::kMaxShDegree);
+        ui::help_on_hover_disabled(fld::sh_degree_help);
+        ImGui::SetNextItemWidth(px(140.0f));
+        if (ui::InputInt(dmsg::aerial_total_cap, &options.total_cap, 100000, 1000000)) {
+            options.total_cap = std::clamp(options.total_cap, 0, app::AerialTraining::max_splats);
+            _aerial_training_changed = true;
+        }
+        if (ImGui::IsItemDeactivatedAfterEdit() && options.total_cap == 1) options.total_cap = 2;
+        ui::help_on_hover_disabled(dmsg::aerial_total_cap_help);
+        const auto weight = [&](const auto& label, const auto& help, float& value) {
+            ImGui::SetNextItemWidth(px(140.0f));
+            if (ui::InputFloat(label, &value, 0.0f, 0.0f, "%.6g")) {
+                value = std::isfinite(value) ? std::max(0.0f, value) : 0.0f;
+                _aerial_training_changed = true;
+            }
+            ui::help_on_hover_disabled(help);
+        };
+        weight(fld::depth_median_huber_weight, fld::depth_median_huber_weight_help, options.depth);
+        weight(fld::transmittance_binary_weight, fld::transmittance_binary_weight_help, options.binary);
+        weight(fld::transmittance_smooth_weight, fld::transmittance_smooth_weight_help, options.smooth);
+        ImGui::EndDisabled();
+        if (training_fixed) ui::TextWrapped(dmsg::aerial_training_fixed);
+    }
+    ImGui::BeginDisabled(!can_resume && (_aerial_photos.empty() || !colmap_available()));
+    if (ui::Button(can_resume ? dmsg::resume_previous : dmsg::aerial_start)) {
+        std::vector<std::string> args{app::exe_path(), "aerial"};
+        if (can_resume) {
+            args.insert(args.end(), {"--resume", _aerial_workspace});
+            if (colmap_available()) args.insert(args.end(), {"--colmap", _colmap_exe});
+        }
+        else args.insert(args.end(), {_aerial_photos, "--out", _aerial_workspace, "--colmap", _colmap_exe});
+        if (!can_resume || (!training_fixed && _aerial_training_changed)) {
+            const auto training = app::aerial_training_args(_aerial_training);
+            args.insert(args.end(), training.begin(), training.end());
+        }
+        _aerial_stage.clear();
+        _aerial_model.clear();
+        _aerial_result = CommandRunner::kNoResult;
+        _aerial.start(args);
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ui::Button(dmsg::title_from_photos)) _aerial_mode = false;
+    ImGui::EndDisabled();
+
+    if (running) {
+        namespace dense_msg = spirula::i18n::msg::dense;
+        const auto* label = &dmsg::add_photos;
+        if (_aerial_stage == "sfm") label = &dmsg::step_mapping;
+        if (_aerial_stage == "dense" || _aerial_stage == "seeds") label = &dense_msg::title;
+        if (_aerial_stage == "partition" || _aerial_stage == "export") label = &dmsg::step_finishing;
+        if (_aerial_stage == "train") label = &msg::section_training;
+        ui::TextWrappedRaw(spirula::i18n::format(dmsg::stage_running, {label->get()}).c_str());
+        if (ui::Button(dmsg::cancel)) _aerial.cancel();
+    } else if (_aerial_result != CommandRunner::kNoResult) {
+        if (_aerial_result == 0 && !_aerial_model.empty()) {
+            ui::Text(msg::batch_status_done);
+            if (ui::Button(dmsg::view_model)) request_open_splat(_aerial_model);
+        } else {
+            ui::Text(_aerial_result == kCancelled ? dmsg::cancelled : msg::batch_status_failed);
+        }
+    }
+    ImGui::Spacing();
+    draw_log_panel(ImGui::GetContentRegionAvail().y);
+}
+#endif
+
 void GuiApp::draw_new_dataset() {
     const bool running = dataset_busy();
 
@@ -9278,9 +9435,23 @@ void GuiApp::draw_new_dataset() {
     ImGui::SameLine();
     ImGui::SetWindowFontScale(1.2f);
     const bool from_video = !_sources.empty() && _sources[0].is_video;
-    ui::Text(from_video ? dmsg::title_from_video : dmsg::title_from_photos);
+    const auto& input_title = from_video ? dmsg::title_from_video : dmsg::title_from_photos;
+#if defined(SS_TOOL_SFM) && defined(SS_BACKEND_VULKAN)
+    ui::Text(_aerial_mode ? dmsg::aerial_reconstruction : input_title);
+#else
+    ui::Text(input_title);
+#endif
     ImGui::SetWindowFontScale(1.0f);
     ImGui::Spacing();
+#if defined(SS_TOOL_SFM) && defined(SS_BACKEND_VULKAN)
+    if (_aerial_mode) {
+        draw_aerial_reconstruction();
+        return;
+    }
+    ImGui::BeginDisabled(native_work_busy() || _batch_active);
+    if (ui::Button(dmsg::aerial_reconstruction)) _aerial_mode = true;
+    ImGui::EndDisabled();
+#endif
 #ifdef SS_TOOL_SFM
     _pose_survey.drawButton(_workspace, native_work_busy());
 #endif

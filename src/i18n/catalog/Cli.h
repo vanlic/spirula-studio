@@ -38,6 +38,21 @@ namespace cli {
 // The subcommand NAME (gui, sfm, train, sam, mesh) is an identifier and is
 // printed verbatim next to these; only the sentence is translated.
 
+SS_MSG(tool_aerial,
+    EN("Reconstruct and train from aerial photos"),
+    JA("空撮写真から再構成・学習"),
+    ZH_HANS("用航拍照片重建并训练"),
+    ZH_HANT("用航拍照片重建並訓練"),
+    KO("항공 사진에서 재구성 및 학습"),
+    DE("Aus Luftbildern rekonstruieren und trainieren"),
+    FR("Reconstruire et entraîner depuis des photos aériennes"),
+    ES("Reconstruir y entrenar con fotos aéreas"),
+    PT("Reconstruir e treinar com fotos aéreas"),
+    IT("Ricostruisci e addestra da foto aeree"),
+    NL("Reconstrueren en trainen met luchtfoto's"),
+    RU("Реконструкция и обучение по аэрофото"),
+    TR("Hava fotoğraflarından yeniden oluştur ve eğit"));
+
 SS_MSG(tool_gui,
     EN("the graphical application (the default)"),
     JA("グラフィカルなアプリケーション（既定）"),

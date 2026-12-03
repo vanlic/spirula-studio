@@ -52,6 +52,7 @@ inline std::string help_text(const char* text, const char* written_as) {
 constexpr const char* kToolTrain = "train";
 constexpr const char* kToolMesh  = "mesh";
 constexpr const char* kToolSfm   = "sfm";
+constexpr const char* kToolAerial = "aerial";
 constexpr const char* kToolSam   = "sam";
 constexpr const char* kToolGeometry = "geometry";
 constexpr const char* kToolDense = "dense";
@@ -72,6 +73,9 @@ int spirula_mesh_main(int argc, char** argv);
 #endif
 #ifdef SS_TOOL_SFM
 int spirula_sfm_main(int argc, char** argv);
+#endif
+#if defined(SS_TOOL_SFM) && defined(SS_TOOL_TRAIN) && defined(SS_BACKEND_VULKAN)
+int spirula_aerial_main(int argc, char** argv);
 #endif
 #ifdef SS_TOOL_SAM
 int spirula_sam_main(int argc, char** argv);

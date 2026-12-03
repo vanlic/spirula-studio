@@ -6,6 +6,7 @@
 
 #include "backend/api/BackendRuntime.h"
 #include "config/TrainConfig.h"
+#include "app/AerialTraining.h"
 #include "app/gui/BatchProcess.h"
 #include "app/gui/ColmapRunner.h"
 #include "app/gui/CommandRunner.h"
@@ -136,7 +137,8 @@ private:
         MeshSource, MeshPhotos, MeshOutput, AddSplatFile, SplatFolder,
         EditSaveFile, EditSaveFolder, RenderProjectSave, RenderProjectOpen,
         RenderOutput, RenderAddModel, StencilFile, SeedPointcloud,
-        ConfigPath, LidarSource, PartitionLidar, ResumeRun, SourceLut
+        ConfigPath, LidarSource, PartitionLidar, ResumeRun, SourceLut,
+        AerialPhotos, AerialWorkspace, AerialColmap
     };
     // Which reconstruction back end the New Dataset screen runs.
     enum class Engine { BuiltIn, Colmap };
@@ -411,6 +413,10 @@ private:
     // on this thread.
     void probe_recent();
     void draw_new_dataset();
+#if defined(SS_TOOL_SFM) && defined(SS_BACKEND_VULKAN)
+    void draw_aerial_reconstruction();
+    void set_aerial_input(const std::string& path, bool workspace);
+#endif
     void draw_dataset_source();       // input list / output / resume
     bool draw_source_lut(size_t input);
     void draw_sensor_toggles(PrepInput& s);
@@ -880,6 +886,14 @@ private:
         std::string error;
     };
     DatasetTraining _dataset_training;
+#if defined(SS_TOOL_SFM) && defined(SS_BACKEND_VULKAN)
+    CommandRunner _aerial;
+    bool _aerial_mode = false;
+    bool _aerial_training_changed = false;
+    app::AerialTraining _aerial_training = app::aerial_training_defaults();
+    int _aerial_result = CommandRunner::kNoResult;
+    std::string _aerial_photos, _aerial_workspace, _aerial_stage, _aerial_model;
+#endif
     // ALIKED and LightGlue, when the advanced options ask for them. Fetched
     // here rather than by the run's child process, whose download nobody
     // asked for and nobody can see.

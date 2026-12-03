@@ -148,6 +148,9 @@ if(SS_BUILD_SFM)
          ${SS_SRC}/app/PoseSurvey.cpp
          ${SS_SRC}/app/cli/sfm_main.cpp
          ${SS_SRC}/app/cli/sfm_ba.cpp)
+    if(SS_BACKEND STREQUAL "vulkan")
+        list(APPEND SS_TOOL_SOURCES ${SS_SRC}/app/cli/aerial_main.cpp)
+    endif()
     list(APPEND SS_TOOL_DEFS SS_TOOL_SFM=1)
     list(APPEND SS_TOOL_LIBS ss_sfm)
 endif()

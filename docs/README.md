@@ -33,6 +33,7 @@ the detail.
 | [notes/sfm-quality-review.md](notes/sfm-quality-review.md) | initial source review, ranked hypotheses for SfM quality and merge robustness, and the prototype evaluation protocol |
 | [notes/sfm-quality-experiments.md](notes/sfm-quality-experiments.md) | selected SfM defaults, ranked prototype tradeoffs, calibration/rendering results, regressions, and resource costs |
 | [notes/lcc-video-reconstruction.md](notes/lcc-video-reconstruction.md) | LCC Studio 2.7 video reconstruction, shipped parameters, and a verified video-to-Gaussian PLY workflow |
+| [notes/lcc-aerial-reconstruction.md](notes/lcc-aerial-reconstruction.md) | one-click aerial photo reconstruction, PatchMatch seeding, partitioned training, and resume |
 | [notes/](notes/) | design notes for individual subsystems |
 
 Authoritative documents that live next to their code rather than here:

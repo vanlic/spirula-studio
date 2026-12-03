@@ -260,6 +260,83 @@ SS_MSG(gamut_dcip3,
     DE("DCI-P3"), FR("DCI-P3"), ES("DCI-P3"), PT("DCI-P3"), IT("DCI-P3"),
     NL("DCI-P3"), RU("DCI-P3"), TR("DCI-P3"));
 
+SS_MSG(aerial_reconstruction,
+    EN("Reconstruct Aerial Photos"), JA("空撮写真を再構成"),
+    ZH_HANS("航拍照片重建"), ZH_HANT("空拍照片重建"), KO("항공 사진 재구성"),
+    DE("Luftbilder rekonstruieren"), FR("Reconstruire des photos aériennes"),
+    ES("Reconstruir fotos aéreas"), PT("Reconstruir fotos aéreas"),
+    IT("Ricostruisci foto aeree"), NL("Luchtfoto's reconstrueren"),
+    RU("Реконструкция по аэрофото"), TR("Hava fotoğraflarını yeniden oluştur"));
+
+SS_MSG(aerial_start,
+    EN("Start Reconstruction"), JA("再構成を開始"),
+    ZH_HANS("开始重建"), ZH_HANT("開始重建"), KO("재구성 시작"),
+    DE("Rekonstruktion starten"), FR("Démarrer la reconstruction"),
+    ES("Iniciar reconstrucción"), PT("Iniciar reconstrução"),
+    IT("Avvia ricostruzione"), NL("Reconstructie starten"),
+    RU("Начать реконструкцию"), TR("Yeniden oluşturmayı başlat"));
+
+SS_MSG(aerial_steps_help,
+    EN("Steps per block. 0 selects the preset schedule."),
+    JA("ブロックごとのステップ数。0 はプリセット。"),
+    ZH_HANS("每块的训练步数。0 使用预设步数。"),
+    ZH_HANT("每塊的訓練步數。0 使用預設步數。"),
+    KO("블록당 학습 스텝. 0은 프리셋을 사용합니다."),
+    DE("Schritte pro Block. 0 verwendet den Vorgabewert."),
+    FR("Étapes par bloc. 0 utilise le préréglage."),
+    ES("Pasos por bloque. 0 usa el preajuste."),
+    PT("Passos por bloco. 0 usa a predefinição."),
+    IT("Passi per blocco. 0 usa il valore predefinito."),
+    NL("Stappen per blok. 0 gebruikt de vooraf ingestelde waarde."),
+    RU("Шаги на блок. 0 включает предустановку."),
+    TR("Blok başına adım. 0 ön ayarı kullanır."));
+
+SS_MSG(aerial_total_cap,
+    EN("Total splat limit"), JA("スプラット総数の上限"),
+    ZH_HANS("高斯总点数上限"), ZH_HANT("高斯總點數上限"), KO("전체 스플랫 수 제한"),
+    DE("Gesamtlimit für Splats"), FR("Limite totale de splats"),
+    ES("Límite total de splats"), PT("Limite total de splats"),
+    IT("Limite totale di splat"), NL("Totale splatlimiet"),
+    RU("Общий лимит сплатов"), TR("Toplam splat sınırı"));
+
+SS_MSG(aerial_total_cap_help,
+    EN("A shared budget across all blocks. 0 keeps the per-block limit."),
+    JA("全ブロック共通の上限。0 はブロックごとの上限を維持。"),
+    ZH_HANS("所有分块共用此上限。0 沿用每块上限。"),
+    ZH_HANT("所有分塊共用此上限。0 沿用每塊上限。"),
+    KO("모든 블록의 공유 한도입니다. 0은 블록별 한도를 유지합니다."),
+    DE("Gemeinsames Limit aller Blöcke. 0 nutzt das Limit je Block."),
+    FR("Budget commun à tous les blocs. 0 conserve la limite par bloc."),
+    ES("Presupuesto común. 0 conserva el límite por bloque."),
+    PT("Orçamento comum. 0 mantém o limite por bloco."),
+    IT("Budget condiviso. 0 mantiene il limite per blocco."),
+    NL("Gedeeld budget voor alle blokken. 0 behoudt de bloklimiet."),
+    RU("Общий бюджет блоков. 0 сохраняет лимит на блок."),
+    TR("Ortak blok bütçesi. 0 blok başına sınırı korur."));
+
+SS_MSG(aerial_training_fixed,
+    EN("This job has started training. Resume uses its saved settings."),
+    JA("学習は開始済みです。再開時は保存済みの設定を使用します。"),
+    ZH_HANS("此作业已开始训练，续跑沿用已保存的设置。"),
+    ZH_HANT("此作業已開始訓練，續跑沿用已儲存的設定。"),
+    KO("이미 학습을 시작했습니다. 재개 시 저장된 설정을 사용합니다."),
+    DE("Das Training hat begonnen. Die Einstellungen bleiben erhalten."),
+    FR("Entraînement commencé. La reprise garde ses réglages."),
+    ES("Entrenamiento iniciado. Se reanuda con los ajustes guardados."),
+    PT("Treino iniciado. A retoma usa as definições guardadas."),
+    IT("Addestramento avviato. La ripresa usa le impostazioni salvate."),
+    NL("Training gestart. Hervatten gebruikt de opgeslagen instellingen."),
+    RU("Обучение началось. Продолжение использует сохранённые настройки."),
+    TR("Eğitim başladı. Devamda kayıtlı ayarlar kullanılır."));
+
+SS_MSG(aerial_colmap,
+    EN("Select CUDA COLMAP"), JA("CUDA 版 COLMAP を選択"),
+    ZH_HANS("选择 CUDA 版 COLMAP"), ZH_HANT("選擇 CUDA 版 COLMAP"),
+    KO("CUDA COLMAP 선택"), DE("CUDA-COLMAP auswählen"),
+    FR("Choisir COLMAP CUDA"), ES("Elegir COLMAP CUDA"), PT("Escolher COLMAP CUDA"),
+    IT("Seleziona COLMAP CUDA"), NL("CUDA-COLMAP selecteren"),
+    RU("Выбрать COLMAP с CUDA"), TR("CUDA COLMAP'i seç"));
+
 SS_MSG(create_dataset,
     EN("Create Dataset"), JA("データセットを作成"), ZH_HANS("创建数据集"),
     ZH_HANT("建立資料集"), KO("데이터셋 만들기"), DE("Datensatz erstellen"),

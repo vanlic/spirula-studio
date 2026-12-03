@@ -80,6 +80,9 @@ const std::vector<Tool>& tools() {
 #ifdef SS_TOOL_SFM
         {app::kToolSfm, &cmsg::tool_sfm, spirula_sfm_main},
 #endif
+#if defined(SS_TOOL_SFM) && defined(SS_TOOL_TRAIN) && defined(SS_BACKEND_VULKAN)
+        {app::kToolAerial, &cmsg::tool_aerial, spirula_aerial_main},
+#endif
 #ifdef SS_TOOL_TRAIN
         {app::kToolTrain, &cmsg::tool_train, spirula_train_main},
 #endif
