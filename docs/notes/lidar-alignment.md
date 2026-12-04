@@ -118,6 +118,60 @@ with `--partition` overrides the JSON. Voronoi uses `voronoi_parts` (0 for
 automatic) and `voronoi_max_images` (the automatic core image cap). The
 `gpixels` and `voxel_size` settings apply to LCC.
 
+### Capture masks
+
+Set `frame_stencil` to the directory containing one nonempty SVG per lens,
+with `data-camera="0"` and `data-camera="1"`. Use the stencil for the same rig
+and lens layout. Set `sam3_model` to a local SAM 3 `.ggml` checkpoint to mask
+transient objects with the GUI's 360-camera prompts. Both paths can be
+absolute or relative to the selected JSON file. Omit a key to skip that step.
+
+Before bundle adjustment, the workflow intersects the fixed, SAM 3 and any
+existing capture masks. It writes the result to `dataset/masks/` for feature
+extraction, LCC visibility and training. The 360-camera prompts for sky,
+cloud, water and wave write to `dataset/feature_masks/`, which only feature
+extraction uses.
+
+### Ubuntu container
+
+Build the Linux `spirula` binary in a builder with the same Ubuntu release
+and CPU architecture as the runtime image. Put it on `PATH` in the runtime
+image and include its shared libraries, including the Vulkan loader.
+
+```bash
+bash build_develop.bash \
+  -DSS_BACKEND=vulkan -DSS_BUILD_GUI=OFF -DSS_BUILD_SFM=ON -DSS_BUILD_SAM=ON
+```
+
+Put the rig's `frame_stencil/` next to the shared `spirula-capture.json`.
+Mount that directory, the model directory and each capture read-only. Mount
+the results directory separately with write access. Example config:
+
+```json
+{
+  "frame_stencil": "frame_stencil",
+  "sam3_model": "/models/sam3-q4_0.ggml"
+}
+```
+
+On an NVIDIA host with the Container Toolkit, expose the GPU and the
+`graphics` driver capability for Vulkan. Use `spirula sam devices` with the
+same GPU settings to check device visibility. The first interactive capture
+can prompt for the SAM 3 licence. For unattended runs after accepting the
+terms, pass `--accept-license sam3=yes` or reuse the saved consent under
+`XDG_CONFIG_HOME`.
+
+```bash
+mkdir -p output
+docker run --rm -it --gpus all -e NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics \
+  -e XDG_CONFIG_HOME=/output/.config \
+  --mount type=bind,src="$PWD/rig",dst=/rig,readonly \
+  --mount type=bind,src="$PWD/models",dst=/models,readonly \
+  --mount type=bind,src="$PWD/capture",dst=/capture,readonly \
+  --mount type=bind,src="$PWD/output",dst=/output \
+  spirula-vulkan spirula capture /capture --config /rig/spirula-capture.json --output /output/run-001
+```
+
 Each run writes to a new directory under `spirula-capture/` in the capture
 folder. The CLI can use a new directory specified with `--output DIR`.
 The output contains the effective JSON settings, the BA report and COLMAP

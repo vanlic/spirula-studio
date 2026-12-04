@@ -1047,11 +1047,13 @@ bool is_image_file(const fs::path& p) {
            e == ".tif" || e == ".tiff" || e == ".webp" || e == ".exr";
 }
 
-void intersect_with_file(std::vector<uint8_t>& px, int w, int h,
+}  // namespace
+
+bool intersect_mask_file(std::vector<uint8_t>& px, int w, int h,
                          const std::string& path, bool flip) {
     int mw = 0, mh = 0;
     std::vector<uint8_t> m;
-    if (!load_stencil(path, mw, mh, m)) return;
+    if (!load_stencil(path, mw, mh, m)) return false;
     for (int y = 0; y < h; y++) {
         const int sy = mh == h ? y : std::min(mh - 1, (int)((float)y / h * mh));
         for (int x = 0; x < w; x++) {
@@ -1059,7 +1061,10 @@ void intersect_with_file(std::vector<uint8_t>& px, int w, int h,
             if ((m[(size_t)sy * mw + sx] != 0) == flip) px[(size_t)y * w + x] = 0;
         }
     }
+    return true;
 }
+
+namespace {
 
 // The mask already at `path` reads as these pixels. Rewriting it anyway would
 // only move its modification time, which is what `spirula sfm` checks feature
@@ -1189,7 +1194,7 @@ int64_t apply_frame_stencil(const FrameStencilRun& run,
                     (sinks.cancel && sinks.cancel->load())) return;
                 const Item& it = items[merges[(size_t)k]];
                 std::vector<uint8_t> px = cache.at({it.w, it.h, it.key_turn}).px;
-                intersect_with_file(px, it.w, it.h, it.src, run.flip_merge);
+                intersect_mask_file(px, it.w, it.h, it.src, run.flip_merge);
                 if (mask_file_holds(it.dst, px, it.w, it.h)) {
                     if (sinks.progress) {
                         std::lock_guard<std::mutex> lk(sink_mu);
@@ -1273,8 +1278,8 @@ int64_t intersect_mask_trees(const std::string& image_dir, const std::string& a,
             if (failed.load() || (cancel && cancel->load())) return;
             const Item& it = items[(size_t)k];
             std::vector<uint8_t> px((size_t)it.w * it.h, 255);
-            if (!it.a.empty()) intersect_with_file(px, it.w, it.h, it.a, flip_a);
-            if (!it.b.empty()) intersect_with_file(px, it.w, it.h, it.b, false);
+            if (!it.a.empty()) intersect_mask_file(px, it.w, it.h, it.a, flip_a);
+            if (!it.b.empty()) intersect_mask_file(px, it.w, it.h, it.b, false);
             if (!stbi_write_png(it.dst.c_str(), it.w, it.h, 1, px.data(), it.w)) {
                 std::lock_guard<std::mutex> lk(mu);
                 error = it.dst;

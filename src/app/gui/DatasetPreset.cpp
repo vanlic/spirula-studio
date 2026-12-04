@@ -2,6 +2,7 @@
 
 #include "app/gui/DatasetPreset.h"
 
+#include "app/Camera360MaskPrompts.h"
 #include "data/JsonField.h"
 #include "dense/ConfigFields.h"
 
@@ -184,16 +185,10 @@ bool dataset_apply_preset(DatasetSettings& s, const std::string& name) {
         // capture whose own frames measure 2:1.
         s.sfm.camera_model = "thin-prism-fisheye";
         s.colmap.camera_model = "THIN_PRISM_FISHEYE";
-        // Whoever holds a 360 camera is in every frame of it, and so are
-        // whatever they carry and their shadow.
         s.sfm.prep.mask_enable = true;
-        s.mask.prompt = "tourist; visitor; pedestrian; photographer; child; person; hand; backpack; "
-                        "selfie stick; shadow of person";
-        // People that are pictures or carvings of people, which the
-        // role terms above would otherwise take.
-        s.mask.negative_prompt = "painting; statue; poster";
-        // Clouds and moving water yield feature points that drift.
-        s.mask.feature_prompt = "sky; cloud; water; wave";
+        s.mask.prompt = app::kCamera360MaskPrompt;
+        s.mask.negative_prompt = app::kCamera360NegativeMaskPrompt;
+        s.mask.feature_prompt = app::kCamera360FeatureMaskPrompt;
         s.sfm.mask_features = true;
         s.border_enable = true;
         return true;

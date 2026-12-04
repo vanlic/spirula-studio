@@ -441,6 +441,7 @@ int runCommand(int argc, char** argv) {
         if (arg == "--images") images = next();
         else if (arg == "--output") output = next();
         else if (arg == "--masks") masks = next();
+        else if (arg == "--feature-masks") cfg.feature_mask_dir = next();
         else if (arg == "--scan") scan = next();
         else if (arg == "--plane-ba") planes = true;
         else if (arg == "--flat") flat = key(next());
@@ -482,6 +483,7 @@ int runCommand(int argc, char** argv) {
             std::puts("spirula sfm survey --images DIR --output DIR --poses FILE PREFIX HEADER W2C ID QX QY QZ QW X Y Z\n"
                       "Columns are zero based. HEADER and W2C are 0 or 1; repeat --poses for more tables.\n"
                       "Options: --masks DIR --scan FILE --plane-ba --focal PX | --intrinsics FILE\n"
+                      "         --feature-masks DIR (feature extraction only)\n"
                       "         --rig FIRST SECOND TRANSFORM --flat PREFIX --replace FRACTION");
             std::puts("The intrinsics TXT lists the camera folder, COLMAP model and source-pixel parameters.\n"
                       "Whitespace-separated example for two cameras");
@@ -562,6 +564,7 @@ int runCommand(int argc, char** argv) {
     report.object().field("version", 2).key("configuration").object()
         .field("images", fs::absolute(fs::u8path(images)).u8string())
         .field("masks", masks.empty() ? masks : fs::absolute(fs::u8path(masks)).u8string())
+        .field("feature_masks", cfg.feature_mask_dir)
         .field("scan", scan.empty() ? scan : fs::absolute(fs::u8path(scan)).u8string())
         .field("camera_model", cfg.camera_model)
         .field("focal_override_px", focal)

@@ -61,6 +61,8 @@ bool rasterize_frame_mask(const FrameMask& m, int width, int height,
 // and to intersect with masks that are already on disk.
 bool load_stencil(const std::string& path, int& width, int& height,
                   std::vector<uint8_t>& out);
+bool intersect_mask_file(std::vector<uint8_t>& pixels, int width, int height,
+                         const std::string& path, bool flip);
 
 // The header only, without decoding.
 bool image_size(const std::string& path, int& width, int& height);
