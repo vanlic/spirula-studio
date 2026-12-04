@@ -9,6 +9,7 @@
 
 #define CudaDeviceExport ForceInline
 #include "int64_compat.slang"
+#include "int8_compat.slang"
 #include "shaders/pixel_wise.slang"
 #include "shaders/photo_geometry.slang"
 #undef CudaDeviceExport
@@ -28,6 +29,45 @@ const int kIsLinear = 0;
 [ForceInline]
 bool _pwt_finitef(float v) {
     return (asuint(v) & 0x7f800000u) != 0x7f800000u;
+}
+
+struct GatherStridedPixelsParams {
+    uint* src;
+    uint* dst;
+    uint width, height, out_width, out_height, offset_x, offset_y;
+    uint channels, element_size, total, wgs_per_row;
+};
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void gather_strided_pixels(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
+                           uniform GatherStridedPixelsParams p) {
+    uint i = (wg.y * p.wgs_per_row + wg.x) * 256 + tid;
+    if (i >= p.total) return;
+    uint row = i / p.out_width;
+    uint x = 2 * (i % p.out_width) + p.offset_x;
+    uint y = 2 * (row % p.out_height) + p.offset_y;
+    gindex_t source = ((gindex_t(row / p.out_height) * p.height + y) * p.width + x) * p.channels;
+    gindex_t target = gindex_t(i) * p.channels;
+    for (uint c = 0; c < p.channels; ++c) {
+        if (p.element_size == 1) u8_store(p.dst, target + c, u8_load(p.src, source + c));
+        else elem_at(p.dst, target + c)[0] = elem_at(p.src, source + c)[0];
+    }
+}
+
+struct StridedPixelIntrinsicsParams {
+    float4* src;
+    float4* dst;
+    uint count, offset_x, offset_y, wgs_per_row;
+};
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void strided_pixel_intrinsics(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
+                              uniform StridedPixelIntrinsicsParams p) {
+    uint i = (wg.y * p.wgs_per_row + wg.x) * 128 + tid;
+    if (i >= p.count) return;
+    p.dst[i] = (p.src[i] + float4(0, 0, 0.5f - p.offset_x, 0.5f - p.offset_y)) * 0.5f;
 }
 
 // ---------------------------------------------------------------------------

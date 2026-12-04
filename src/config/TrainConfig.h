@@ -152,6 +152,7 @@ inline bool train_choice_valid(const std::string& value, const char* choices) {
     X(int, sampling_seed, 0, "dataset", "expert", "")                         \
     X(int, max_resolution, 0, "dataset", "basic", "")                         \
     X(float, train_resolution_divisor, 0.0f, "dataset", "basic", "")         \
+    X(bool, strided_pixel_sampling, false, "dataset", "advanced", "")       \
     X(std::string, downscale_rounding_mode, "floor", "dataset", "advanced", "floor|ceil|round") \
     X(bool, cache_downscaled_images, true, "dataset", "advanced", "")        \
     X(bool, progressive_resolution, false, "dataset", "basic", "")           \

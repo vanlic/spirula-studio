@@ -314,11 +314,16 @@ enum class SaveClass : uint8_t {
   X(GtDepth                        , "gt.depth",                          Image    , Never) \
   X(GtNormal                       , "gt.normal",                         Image    , Never) \
   X(GtAlpha                        , "gt.alpha",                          Image    , Never) \
+  X(GtStridedRgb                   , "gt.strided_rgb",                    Image    , Never) \
+  X(GtStridedDepth                 , "gt.strided_depth",                  Image    , Never) \
+  X(GtStridedNormal                , "gt.strided_normal",                 Image    , Never) \
+  X(GtStridedAlpha                 , "gt.strided_alpha",                  Image    , Never) \
   X(GtStagingU8                    , "gt.staging_u8",                     Image    , Never) \
   X(GtStagingU16                   , "gt.staging_u16",                    Image    , Never) \
   /* ---- camera table ---- */ \
   X(CamViewmats                    , "cam.viewmats",                      Other    , Never) \
   X(CamIntrins                     , "cam.intrins",                       Other    , Never) \
+  X(CamStridedIntrins              , "cam.strided_intrins",               Other    , Never) \
   X(CamDistCoeffs                  , "cam.dist_coeffs",                   Other    , Never) \
   /* ---- warped-setup staging ---- */ \
   X(WarpInputIntrins               , "warp.input_intrins",                Other    , Never) \

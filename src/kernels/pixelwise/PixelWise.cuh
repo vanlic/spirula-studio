@@ -209,6 +209,17 @@ struct AppearanceChainParams {
 
 
 
+void gather_strided_pixels(
+    const void* src, void* dst, int batch, int width, int height,
+    int out_width, int out_height, int offset_x, int offset_y, int channels, int element_size
+);
+
+
+void strided_pixel_intrinsics(
+    const float4* src, float4* dst, int count, int offset_x, int offset_y
+);
+
+
 void uint8_image_to_float_tensor(
     DeviceTensor3D<uint8_t> img_in,  // [B, H, W, C] (C packed as uint8_t)
     DeviceTensor3D<float> img_out    // [B, H, W, C]

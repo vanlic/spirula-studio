@@ -688,6 +688,7 @@ EngineStepConfig build_step_config(const TrainConfig& c, const RunState& st, int
     int max_steps_lr = c.max_steps.value_or(c.num_iterations);
     float alpha = st.train_frame_scale;
     EngineStepConfig cfg;
+    cfg.strided_pixel_sampling = c.strided_pixel_sampling;
 
     // ---- loss ----------------------------------------------------------
     cfg.loss.weights = build_loss_weights(c, step);

@@ -8,6 +8,7 @@
 #include "core/Env.h"
 #include "engine/EngineCommon.h"
 #include "engine/EngineState.h"
+#include "backend/api/PixelWise.h"
 #include "shaders/screen_layout.h"
 
 #include <cstdio>
@@ -227,10 +228,54 @@ void _engine_step_image_stages(TorchTensorView cam_indices) {
 }
 
 
-// Forward + bilagrid/PPISP forward + loss + raster/proj backward only.
-// No optimizer / densify. Used both as a per-sub-batch step in split mode
-// and as the inner of the single-batch path. Returns the loss_dict from
-// engine_compute_loss_backward; callers aggregate across sub-batches.
+static void _sample_training_pixels(int step) {
+    auto& e = engine();
+    auto& cam = e.camera;
+    auto& gt = e.gt;
+    const int width = cam.width, height = cam.height;
+    if (!gt.has_gt || width < 4 || height < 4 || cam.model == CameraModelType::EQUIRECTANGULAR)
+        return;
+
+    const auto depth = _dt3d_tv(gt.depth);
+    const auto normal = _dt3d_tv(gt.normal);
+    const auto alpha = _dt3d_tv(gt.alpha);
+    auto aligned = [&](const TorchTensorView& view) {
+        const auto& shape = std::get<2>(view);
+        return std::get<0>(view) == 0 || (shape.size() == 4 &&
+            shape[0] == cam.num && shape[1] == height && shape[2] == width);
+    };
+    if (!aligned(gt.rgb) || !aligned(depth) || !aligned(normal) || !aligned(alpha))
+        return;
+
+    const unsigned phase = static_cast<unsigned>(step) & 3;
+    const int offset_x = phase & 1, offset_y = phase >> 1;
+    const int out_width = (width + 1 - offset_x) / 2;
+    const int out_height = (height + 1 - offset_y) / 2;
+    auto gather = [&](const TorchTensorView& view, PoolSlot slot) {
+        if (std::get<0>(view) == 0) return view;
+        const uint32_t elem = std::get<1>(view);
+        const int64_t channels = std::get<2>(view)[3];
+        const size_t bytes = (size_t)cam.num * out_width * out_height * channels * elem;
+        void* dst = DevicePool::global().acquire<uint32_t>(slot, (bytes + 3) / 4);
+        gather_strided_pixels((const void*)std::get<0>(view), dst, cam.num, width, height,
+                              out_width, out_height, offset_x, offset_y, (int)channels, elem);
+        return TorchTensorView((uint64_t)dst, elem, {cam.num, out_height, out_width, channels});
+    };
+
+    gt.rgb = gather(gt.rgb, PoolSlot::GtStridedRgb);
+    if (gt.depth.data_ptr()) gt.depth = DeviceTensor3D<float>(gather(depth, PoolSlot::GtStridedDepth));
+    if (gt.normal.data_ptr()) gt.normal = DeviceTensor3D<float3>(gather(normal, PoolSlot::GtStridedNormal));
+    if (gt.alpha.data_ptr()) gt.alpha = DeviceTensor3D<bool>(gather(alpha, PoolSlot::GtStridedAlpha));
+
+    // A compact pixel center p maps to 2*p + offset - 0.5 in the source image.
+    DeviceVector<float4> intrinsics;
+    intrinsics.resize(PoolSlot::CamStridedIntrins, cam.num);
+    strided_pixel_intrinsics(cam.intrins.data_ptr(), intrinsics.data_ptr(), cam.num, offset_x, offset_y);
+    cam.intrins = intrinsics;
+    cam.width = out_width;
+    cam.height = out_height;
+}
+
 static std::map<std::string, float> _engine_step_fwd_bwd_only(
     int step, int max_steps,
     std::string primitive,
@@ -244,6 +289,10 @@ static std::map<std::string, float> _engine_step_fwd_bwd_only(
     // a sync and the wall time here is the step's device time.
     const auto step_t0 = std::chrono::steady_clock::now();
     const double alloc_t0 = DevicePool::global().alloc_seconds();
+    if (cfg.strided_pixel_sampling) {
+        StepTimingScope loading(StepPart::Loading, StepScale::Pixels);
+        _sample_training_pixels(step);
+    }
     engine_bin_tile_claim();
     engine().optim.use_fused_proj_bwd_optim = cfg.optim.use_fused_proj_bwd_optim;
     // Block-wise quantized gradient accumulation: only on the non-FPBO path

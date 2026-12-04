@@ -109,6 +109,47 @@ float overexposure_scale(int64_t b, int64_t h, int64_t w, float weight) {
 
 /* API definitions matching kernels/pixelwise/PixelWise.cuh (training subset) */
 
+void gather_strided_pixels(
+    const void* src, void* dst, int batch, int width, int height,
+    int out_width, int out_height, int offset_x, int offset_y, int channels, int element_size
+) {
+    const int64_t pixels = int64_t(batch) * out_width * out_height;
+    if (pixels > INT32_MAX)
+        throw std::runtime_error("gather_strided_pixels: too many output pixels");
+    struct Params {
+        uint64_t src, dst;
+        uint32_t width, height, out_width, out_height, offset_x, offset_y;
+        uint32_t channels, element_size, total, wgs_per_row;
+    } p{};
+    static_assert(sizeof(Params) == 56, "layout");
+    p.src = (uint64_t)src;
+    p.dst = (uint64_t)dst;
+    p.width = width;
+    p.height = height;
+    p.out_width = out_width;
+    p.out_height = out_height;
+    p.offset_x = offset_x;
+    p.offset_y = offset_y;
+    p.channels = channels;
+    p.element_size = element_size;
+    p.total = (uint32_t)pixels;
+    vkk::dispatch_flat("pixel_wise_train.gather_strided_pixels", {}, p.total, 256,
+                       &p, sizeof(p), &p.wgs_per_row);
+}
+
+void strided_pixel_intrinsics(
+    const float4* src, float4* dst, int count, int offset_x, int offset_y
+) {
+    struct Params {
+        uint64_t src, dst;
+        uint32_t count, offset_x, offset_y, wgs_per_row;
+    } p{(uint64_t)src, (uint64_t)dst, (uint32_t)count,
+        (uint32_t)offset_x, (uint32_t)offset_y, 0};
+    static_assert(sizeof(Params) == 32, "layout");
+    vkk::dispatch_flat("pixel_wise_train.strided_pixel_intrinsics", {}, count, 128,
+                       &p, sizeof(p), &p.wgs_per_row);
+}
+
 void blend_background_backward(
     DeviceTensor3D<float3> rgb,
     DeviceTensor3D<float> transmittance,

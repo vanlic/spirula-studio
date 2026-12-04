@@ -5,6 +5,57 @@
 
 #include "kernels/pixelwise/PixelWiseCommon.cuh"
 
+template<typename T>
+static __global__ void gather_strided_pixels_kernel(
+    const T* src, T* dst, int width, int height, int out_width, int out_height,
+    int offset_x, int offset_y, int channels, int64_t total
+) {
+    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int64_t row = i / out_width;
+    const int x = 2 * (i % out_width) + offset_x;
+    const int y = 2 * (row % out_height) + offset_y;
+    const int64_t source = ((row / out_height * height + y) * width + x) * channels;
+    for (int c = 0; c < channels; ++c) dst[i * channels + c] = src[source + c];
+}
+
+/*[AutoHeaderGeneratorExport]*/
+void gather_strided_pixels(
+    const void* src, void* dst, int batch, int width, int height,
+    int out_width, int out_height, int offset_x, int offset_y, int channels, int element_size
+) {
+    const int64_t total = int64_t(batch) * out_width * out_height;
+    if (element_size == 1) {
+        gather_strided_pixels_kernel<<<_LAUNCH_ARGS_1D(total, 256)>>>(
+            static_cast<const uint8_t*>(src), static_cast<uint8_t*>(dst),
+            width, height, out_width, out_height, offset_x, offset_y, channels, total);
+    } else {
+        gather_strided_pixels_kernel<<<_LAUNCH_ARGS_1D(total, 256)>>>(
+            static_cast<const float*>(src), static_cast<float*>(dst),
+            width, height, out_width, out_height, offset_x, offset_y, channels, total);
+    }
+    CHECK_DEVICE_ERROR(cudaGetLastError());
+}
+
+static __global__ void strided_pixel_intrinsics_kernel(
+    const float4* src, float4* dst, int count, int offset_x, int offset_y
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const float4 k = src[i];
+    dst[i] = make_float4(k.x * 0.5f, k.y * 0.5f,
+        (k.z + (0.5f - offset_x)) * 0.5f, (k.w + (0.5f - offset_y)) * 0.5f);
+}
+
+/*[AutoHeaderGeneratorExport]*/
+void strided_pixel_intrinsics(
+    const float4* src, float4* dst, int count, int offset_x, int offset_y
+) {
+    strided_pixel_intrinsics_kernel<<<_LAUNCH_ARGS_1D(count, 128)>>>(
+        src, dst, count, offset_x, offset_y);
+    CHECK_DEVICE_ERROR(cudaGetLastError());
+}
+
 
 // ================
 // Type Conversion

@@ -415,4 +415,5 @@ struct EngineStepConfig {
     BilagridStepConfig   bilagrid;
     PpispStepConfig      ppisp;
     BackgroundStepConfig background;
+    bool strided_pixel_sampling = false;
 };

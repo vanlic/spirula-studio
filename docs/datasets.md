@@ -712,6 +712,18 @@ they load at their own size whatever the divisor. On 60 MP JPEGs at divisor 8,
 A caller with no image decoders leaves `probe_image_size` null and gets the
 reconstruction's resolution unchanged; the WebAssembly viewer does exactly that.
 
+Enable [PennyGS strided pixel sampling](https://arxiv.org/html/2611.27525v1#S3.SS4)
+with `spirula train --strided-pixel-sampling true` or **Strided pixel sampling** in the
+advanced dataset settings. Each training step renders one pixel per 2×2 block at
+its original pixel center and compares it with the corresponding target. The four
+offsets cycle with the training step. Image-space losses, calibration correction
+and the 3DGS/Mip projection filter operate in compact pixel units. Keep the
+training resolution at the loaded image size to sample the original captures.
+
+Direct equirectangular renders, images with an axis under four pixels and batches
+with supervision maps of a different size use the full training grid. Evaluation
+renders at its configured resolution.
+
 ## 360 cameras (GoPro MAX and MAX 2 `.360`)
 
 The ten views of a frame share one file stem under `cam0/` .. `cam9/`, so
