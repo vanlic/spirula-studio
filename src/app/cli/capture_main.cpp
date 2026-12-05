@@ -54,6 +54,7 @@ struct Options {
     }
 
     std::string partition = "lcc";
+    std::string partition_mask = "spirula";
     double gpixels = 8.0;
     double voxel_size = 0.2;
     int voronoi_parts = 0;
@@ -68,7 +69,7 @@ struct Options {
 };
 
 #define SS_CAPTURE_OPTIONS(X) \
-    X(partition) X(gpixels) X(voxel_size) X(voronoi_parts) X(voronoi_max_images) \
+    X(partition) X(partition_mask) X(gpixels) X(voxel_size) X(voronoi_parts) X(voronoi_max_images) \
     X(sh_degree) X(cap_max) X(num_iterations) X(lidar_weight) X(trajectory_frame) \
     X(frame_stencil) X(sam3_model)
 
@@ -126,6 +127,8 @@ PartitionOptions partition_options(const Options& opt) {
     if (opt.partition == "lcc") result.method = PartitionMethod::Lcc;
     else if (opt.partition == "voronoi") result.method = PartitionMethod::Voronoi;
     else throw std::runtime_error("partition must be lcc or voronoi");
+    if (!train_choice_valid(opt.partition_mask, kPartitionMaskChoices))
+        throw std::runtime_error("partition_mask must be auto, spirula, or lcc");
     if (opt.trajectory_frame != "camera0" && opt.trajectory_frame != "lidar")
         throw std::runtime_error("trajectory_frame must be camera0 or lidar");
     if (opt.gpixels <= 0 || opt.voxel_size <= 0 || opt.voronoi_parts > 254 || opt.voronoi_max_images < 1 ||
@@ -308,6 +311,7 @@ std::string prepare_capture_masks(const fs::path& root, const fs::path& dataset,
 
 void usage(const char* program) {
     std::printf("Usage: %s <capture-folder> [--config FILE] [--partition lcc|voronoi] [--output DIR]\n"
+                "       [--partition-mask auto|spirula|lcc]\n"
                 "       %s --print-config\n"
                 "Reads 0/, 1/, frames.csv, extrinsics TXT and one LAZ from the capture folder.\n"
                 "Loads spirula-capture.json from the capture folder when present.\n"
@@ -389,7 +393,8 @@ int run_capture(const fs::path& root, fs::path out, const Options& opt) {
         const std::string name = "part-" + std::to_string(k);
         run_child("Training part " + std::to_string(k + 1) + "/" + std::to_string(part.num_parts),
             {"train", kLidarPinholePreset, "--data", data, "--partition", partition_path,
-             "--partition-part", std::to_string(k), "--lidar-scan", scan, "--lidar-poses", input.lidar_poses,
+             "--partition-part", std::to_string(k), "--partition-mask", opt.partition_mask,
+             "--lidar-scan", scan, "--lidar-poses", input.lidar_poses,
              "--lidar-weight", json_number_exact(opt.lidar_weight), "--sh-degree", std::to_string(opt.sh_degree),
              "--cap-max", std::to_string(opt.cap_max), "--num-iterations", std::to_string(opt.num_iterations),
              "--disable-viewer", "true", "--output-dir-prefix", runs_dir.u8string(), "--output-dir-name", name});
@@ -416,7 +421,7 @@ int spirula_capture_main(int argc, char** argv) try {
         return 0;
     }
     fs::path root, config, output;
-    std::string method;
+    std::string method, mask;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         auto next = [&]() -> std::string {
@@ -426,6 +431,7 @@ int spirula_capture_main(int argc, char** argv) try {
         if (arg == "--help" || arg == "-h") { usage(argv[0]); return 0; }
         if (arg == "--config") config = fs::u8path(next());
         else if (arg == "--partition") method = next();
+        else if (arg == "--partition-mask") mask = next();
         else if (arg == "--output") output = fs::absolute(fs::u8path(next())).lexically_normal();
         else if (!arg.empty() && arg[0] != '-' && root.empty()) root = fs::u8path(arg);
         else throw std::runtime_error("Unexpected argument: " + arg);
@@ -435,6 +441,7 @@ int spirula_capture_main(int argc, char** argv) try {
     if (config.empty() && fs::exists(root / kConfigFile)) config = root / kConfigFile;
     auto opt = read_options(config);
     if (!method.empty()) opt.partition = method;
+    if (!mask.empty()) opt.partition_mask = mask;
     std::signal(SIGINT, [](int) { interrupted.store(true); });
     return run_capture(root, output, opt);
 } catch (const PartitionCancelled&) {

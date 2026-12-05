@@ -100,6 +100,8 @@ inline bool train_choice_valid(const std::string& value, const char* choices) {
 // The field table
 // ===========================================================================
 
+inline constexpr char kPartitionMaskChoices[] = "auto|spirula|lcc";
+
 #define SS_CONFIG_FIELDS(X) \
                                                                              \
     /* ==== run -- run control: where output goes, how long, checkpoints, viewer ==== */ \
@@ -144,6 +146,7 @@ inline bool train_choice_valid(const std::string& value, const char* choices) {
     X(bool, init_ply_add_points, false, "dataset", "advanced", "")           \
     X(std::string, partition, "", "dataset", "advanced", "<file>.json")      \
     X(int, partition_part, -1, "dataset", "advanced", "")                    \
+    X(std::string, partition_mask, "auto", "dataset", "advanced", kPartitionMaskChoices) \
     X(std::string, roi_region, "", "dataset", "advanced", "<data>/<file>.json") \
     X(float, roi_outside_weight, 1e-4f, "dataset", "advanced", "")           \
     X(float, roi_outside_opacity_decay, 1.0f, "dataset", "advanced", "")     \

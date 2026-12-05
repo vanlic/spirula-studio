@@ -33,6 +33,7 @@ private:
     bool open_ = false, plane_ = false, replace_ = false;
     bool capture_ = false;
     int capture_method_ = 0;
+    int capture_mask_ = 0;
     std::string capture_root_, capture_config_, capture_model_;
     float focal_ = 0, overlap_ = 80;
     std::string images_, output_, masks_, scan_, transform_, intrinsics_, flat_;

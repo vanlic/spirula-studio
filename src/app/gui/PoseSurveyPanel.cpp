@@ -10,6 +10,7 @@
 #include "i18n/catalog/Gui.h"
 #include "i18n/catalog/Partition.h"
 #include "i18n/catalog/PoseSurvey.h"
+#include "i18n/catalog/TrainFields.h"
 
 #include <algorithm>
 #include <cctype>
@@ -88,9 +89,13 @@ void PoseSurveyPanel::drawCaptureButton(bool disabled, bool full_width) {
 
 void PoseSurveyPanel::drawCapture() {
     namespace P = spirula::i18n::msg::partition;
+    namespace F = spirula::i18n::msg::field;
     pathRow(M::capture_folder, capture_root_, FileDialog::Mode::Folder);
     pathRow(M::capture_config, capture_config_, FileDialog::Mode::File, {".json"});
     ui::Combo(P::lbl_method, &capture_method_, {&M::capture_default, &P::meth_lcc, &P::meth_voronoi});
+    ui::Combo(F::partition_mask, &capture_mask_,
+              {&M::capture_mask_default, &M::capture_mask_spirula, &M::capture_mask_lcc});
+    ui::help_on_hover(F::partition_mask_help);
     ImGui::BeginDisabled(capture_root_.empty() || picker_.is_open());
     if (ui::Button(M::capture_start)) {
         namespace i18n = spirula::i18n;
@@ -99,6 +104,8 @@ void PoseSurveyPanel::drawCapture() {
         if (!capture_config_.empty()) args.insert(args.end(), {"--config", capture_config_});
         if (capture_method_ != 0)
             args.insert(args.end(), {"--partition", capture_method_ == 1 ? "lcc" : "voronoi"});
+        if (capture_mask_ != 0)
+            args.insert(args.end(), {"--partition-mask", capture_mask_ == 1 ? "spirula" : "lcc"});
         log_.clear();
         status_.clear();
         capture_model_.clear();

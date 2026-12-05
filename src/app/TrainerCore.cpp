@@ -1018,13 +1018,19 @@ void TrainerSession::apply_partition_config(ParsedDataset& d, const ScenePartiti
     if (cfg.partition_part < 0 || cfg.partition_part >= p.num_parts)
         throw std::runtime_error(lfmt(lmsg::err_partition_part, {p.num_parts}));
     if (&d == &ds) roi = p.training_region(cfg.partition_part);
-    if (&d == &ds && cfg.roi_mask_pixels && p.options.method == PartitionMethod::Lcc && !p.spatial_parts.empty()) {
+    const bool make_masks = &d == &ds && cfg.roi_mask_pixels && roi;
+    const bool lcc_partition = p.options.method == PartitionMethod::Lcc && !p.spatial_parts.empty();
+    const bool use_lcc = cfg.partition_mask == "lcc" || (cfg.partition_mask == "auto" && lcc_partition);
+    const bool labels_match = (int64_t)p.point_label.size() == d.points.num();
+    if (make_masks && use_lcc) {
         auto masks = std::make_shared<LccMasks>();
         masks->geometry = lcc_training_mask_geometry(d, p, [this](const std::string& s) { log(s); });
-        masks->part = p.spatial_parts[(size_t)cfg.partition_part];
-        if (p.options.lcc_sky_ring) masks->sky_angle = p.options.lcc_sky_max_angle;
+        if (lcc_partition && p.options.lcc_sky_ring) {
+            masks->part = p.spatial_parts[(size_t)cfg.partition_part];
+            masks->sky_angle = p.options.lcc_sky_max_angle;
+        }
         lcc_masks = std::move(masks);
-    } else if (&d == &ds && (int64_t)p.point_label.size() == d.points.num()) {
+    } else if (make_masks && (labels_match || (!p.spatial_parts.empty() && !p.filters_seed_points()))) {
         if (p.spatial_parts.empty()) {
             roi_cloud = d.points.xyz;
             roi_cloud_inside.resize(p.point_label.size());
@@ -1034,8 +1040,9 @@ void TrainerSession::apply_partition_config(ParsedDataset& d, const ScenePartiti
             const Aabb box = p.spatial_parts[(size_t)cfg.partition_part].expanded();
             const bool filtered = p.filters_seed_points();
             if (!filtered) roi_cloud = d.points.xyz;
-            roi_cloud_inside.reserve(p.point_label.size());
-            for (size_t i = 0; i < p.point_label.size(); i++) {
+            const size_t point_count = (size_t)d.points.num();
+            roi_cloud_inside.reserve(point_count);
+            for (size_t i = 0; i < point_count; i++) {
                 if (filtered && p.point_label[i] < 0) continue;
                 const double* xyz = &d.points.xyz[i * 3];
                 if (filtered) roi_cloud.insert(roi_cloud.end(), xyz, xyz + 3);

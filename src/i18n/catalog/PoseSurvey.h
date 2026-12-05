@@ -64,6 +64,23 @@ SS_MSG(capture_default,
     RU("По настройкам (по умолчанию LCC)"),
     TR("Ayarlara göre (varsayılan LCC)"));
 
+SS_MSG(capture_mask_default,
+    EN("Use settings (Spirula default)"), JA("設定に従う（既定は Spirula）"),
+    ZH_HANS("按配置（默认 Spirula）"), ZH_HANT("依設定（預設 Spirula）"),
+    KO("설정 사용(기본 Spirula)"), DE("Laut Einstellungen (Standard Spirula)"),
+    FR("Selon les réglages (Spirula par défaut)"), ES("Según los ajustes (Spirula por defecto)"),
+    PT("Conforme a configuração (Spirula padrão)"), IT("Come da impostazioni (Spirula predefinito)"),
+    NL("Volgens instellingen (standaard Spirula)"), RU("По настройкам (по умолчанию Spirula)"),
+    TR("Ayarlara göre (varsayılan Spirula)"));
+
+SS_MSG(capture_mask_spirula,
+    EN("Spirula"), JA("Spirula"), ZH_HANS("Spirula"), ZH_HANT("Spirula"),
+    KO("Spirula"), DE("Spirula"), FR("Spirula"), ES("Spirula"), PT("Spirula"),
+    IT("Spirula"), NL("Spirula"), RU("Spirula"), TR("Spirula"));
+SS_MSG(capture_mask_lcc,
+    EN("LCC"), JA("LCC"), ZH_HANS("LCC"), ZH_HANT("LCC"), KO("LCC"), DE("LCC"),
+    FR("LCC"), ES("LCC"), PT("LCC"), IT("LCC"), NL("LCC"), RU("LCC"), TR("LCC"));
+
 SS_MSG(capture_start,
     EN("Start reconstruction"),
     JA("再構築を開始"),

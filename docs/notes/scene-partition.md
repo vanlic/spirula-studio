@@ -401,11 +401,14 @@ matches the full model.
    (the sky past a bounded region does not), widens what is inside by a margin
    so the seam stays supervised, ANDs any existing mask, and writes the
    result under `<run>/roi_masks/` (`write_region_masks`). On Dataset A a
-    third of the pixels drop out. LCC projects each block's visible voxels
+    third of the pixels drop out. The LCC mask projects each block's visible voxels
     inside its expanded region into its selected views, preserving shared
     geometry in the overlap. It merges the projected footprints with the
     sky-ring coverage when enabled, intersects with the existing mask, and
     writes the result to the same `roi_masks/` directory.
+   Choose the training mask with `--partition-mask spirula|lcc|auto` or the
+   **Partition mask** setting in All Options. `auto` uses voxel masks for
+   LCC partitions and seed-point masks for the others.
    `region_parity` holds the device test to the host mirror. The region is
    in the dataset's frame and the splats in the training frame
    (`relative_scale * (p - center)`), so `setup_region` moves the compiled

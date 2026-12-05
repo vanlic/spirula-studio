@@ -118,6 +118,11 @@ with `--partition` overrides the JSON. Voronoi uses `voronoi_parts` (0 for
 automatic) and `voronoi_max_images` (the automatic core image cap). The
 `gpixels` and `voxel_size` settings apply to LCC.
 
+Set `"partition_mask": "lcc"` to use voxel masks for training each part.
+The capture default is `spirula`, which projects seed points. `auto` follows
+the partition method. The GUI selector or `--partition-mask` overrides the
+JSON. This setting applies to per-part training masks.
+
 ### Capture masks
 
 Set `frame_stencil` to the directory containing one nonempty SVG per lens,
