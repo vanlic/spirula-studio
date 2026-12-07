@@ -41,6 +41,7 @@ namespace fs = std::filesystem;
 using namespace spirula;
 
 constexpr char kConfigFile[] = "spirula-capture.json";
+constexpr float kFisheyeBorderShrink = 0.02f;
 std::atomic<bool> interrupted{false};
 
 struct Options {
@@ -260,13 +261,11 @@ void write_sam3_masks(const std::string& model, const fs::path& images, const fs
 std::string prepare_capture_masks(const fs::path& root, const fs::path& dataset,
                                   const Options& opt, const app::MaskSet& stencil) {
     const auto input = root / "masks";
-    if (stencil.empty() && opt.sam3_model.empty())
-        return fs::is_directory(input) ? input.u8string() : std::string{};
-
     const auto images = dataset / "images";
     const auto masks = dataset / "masks";
+    const auto groups = app::group_frames_by_camera(images.u8string());
     std::vector<std::string> names;
-    for (const auto& [camera, files] : app::group_frames_by_camera(images.u8string())) {
+    for (const auto& [camera, files] : groups) {
         for (const auto& file : files)
             names.push_back((fs::u8path(camera) / fs::u8path(file).filename()).generic_u8string());
     }
@@ -285,20 +284,28 @@ std::string prepare_capture_masks(const fs::path& root, const fs::path& dataset,
             throw std::runtime_error("Cannot write capture mask: " + output.u8string());
     }
 
-    if (!stencil.empty()) {
-        log("[capture] Applying frame stencil");
-        app::FrameStencilRun run;
-        run.image_dir = images.u8string();
-        run.mask_dir = masks.u8string();
-        app::apply_mask_set(run.stencil, stencil);
-        app::FrameStencilSinks sinks;
-        sinks.cancel = &interrupted;
-        std::string error;
-        const auto written = app::apply_frame_stencil(run, sinks, error);
-        check_cancelled();
-        if (written != (int64_t)names.size())
-            throw std::runtime_error("Could not apply frame stencil to every image " + error);
-    }
+    log("[capture] Applying fisheye border masks (2% inward) and frame stencils");
+    app::FrameStencilRun run;
+    run.image_dir = images.u8string();
+    run.mask_dir = masks.u8string();
+    run.stencil.shrink = kFisheyeBorderShrink;
+    app::apply_mask_set(run.stencil, stencil);
+    run.stencil.detect_border = true;
+    for (auto& [camera, setting] : run.stencil.cameras) setting.detect_border = true;
+    run.detect.refine_dark_rim = true;
+    run.intersect_border = true;
+    app::FrameStencilSinks sinks;
+    sinks.cancel = &interrupted;
+    int64_t expected = 0;
+    sinks.resolved = [&](const std::string& camera, const app::FrameMask& mask, const app::BorderDetect& border) {
+        if (border.found || !mask.empty()) expected += (int64_t)groups.at(camera).size();
+        log("[capture] Camera " + camera + (border.found ? ": fitted fisheye border" : ": no fisheye border found"));
+    };
+    std::string error;
+    const auto written = app::apply_frame_stencil(run, sinks, error);
+    check_cancelled();
+    if (written != expected)
+        throw std::runtime_error("Could not write capture frame masks " + error);
 
 #ifdef SS_TOOL_SAM
     if (!opt.sam3_model.empty()) {
@@ -306,7 +313,7 @@ std::string prepare_capture_masks(const fs::path& root, const fs::path& dataset,
         write_sam3_masks(opt.sam3_model, images, masks, dataset / "feature_masks", names);
     }
 #endif
-    return masks.u8string();
+    return fs::is_directory(masks) ? masks.u8string() : std::string{};
 }
 
 void usage(const char* program) {
@@ -315,7 +322,7 @@ void usage(const char* program) {
                 "       %s --print-config\n"
                 "Reads 0/, 1/, frames.csv, extrinsics TXT and one LAZ from the capture folder.\n"
                 "Loads spirula-capture.json from the capture folder when present.\n"
-                "Set frame_stencil and sam3_model in the config to enable masking.\n"
+                "Fits a fisheye mask per lens. Set frame_stencil and sam3_model for extra masks.\n"
                 "Runs bundle adjustment, partitioning, training and ownership merge.\n",
                 program, program);
 }

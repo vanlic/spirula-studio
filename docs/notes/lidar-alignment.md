@@ -131,8 +131,11 @@ and lens layout. Set `sam3_model` to a local SAM 3 `.ggml` checkpoint to mask
 transient objects with the GUI's 360-camera prompts. Both paths can be
 absolute or relative to the selected JSON file. Omit a key to skip that step.
 
-Before bundle adjustment, the workflow intersects the fixed, SAM 3 and any
-existing capture masks. It writes the result to `dataset/masks/` for feature
+Before bundle adjustment, the workflow fits the fisheye image circle for each
+lens and shrinks its radius by 2%. It intersects the fitted border mask with
+the fixed SVG, SAM 3 and any existing capture masks. If a lens has no reliable
+fit, the workflow logs it and uses the other masks for that lens.
+It writes the result to `dataset/masks/` for feature
 extraction, LCC visibility and training. The 360-camera prompts for sky,
 cloud, water and wave write to `dataset/feature_masks/`, which only feature
 extraction uses.

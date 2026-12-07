@@ -546,6 +546,39 @@ void test_border_adjustment() {
               large_shrink[105 * W + 76] == 255,
           "border: extended shrink removes the remaining rim while keeping the centre");
 
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "spirula_frame_mask_border_intersection";
+    const auto photo_dir = root / "images";
+    const auto mask_dir = root / "masks";
+    fs::create_directories(photo_dir);
+    const auto image_path = photo_dir / "frame.png";
+    const auto second_image = photo_dir / "next.png";
+    check(stbi_write_png(image_path.string().c_str(), W, H, 1, pixels.data(), W) != 0,
+          "border: writes a synthetic fisheye frame");
+    fs::copy_file(image_path, second_image, fs::copy_options::overwrite_existing);
+    app::FrameStencilRun run;
+    run.image_dir = photo_dir.string();
+    run.mask_dir = mask_dir.string();
+    run.stencil.detect_border = true;
+    run.stencil.shrink = 0.02f;
+    run.intersect_border = true;
+    app::MaskShape full_frame;
+    full_frame.kind = app::MaskShape::Kind::Rect;
+    full_frame.cx = full_frame.cy = 0;
+    full_frame.rx = full_frame.ry = 1;
+    run.stencil.mask.shapes.push_back(full_frame);
+    std::string write_error;
+    check(app::apply_frame_stencil(run, {}, write_error) == 2, "border: writes the intersected masks");
+    int w = 0, h = 0;
+    std::vector<uint8_t> output;
+    const auto mask_path = mask_dir / "frame.png";
+    check(app::load_stencil(mask_path.string(), w, h, output) && w == W && h == H &&
+              output == raster({app::shrink_border(raw.shape, 0.02f)}, W, H),
+          "border: a keep shape cannot restore pixels outside the 2% inset");
+    std::error_code ec;
+    for (const auto& path : {mask_path, mask_dir / "next.png", image_path, second_image, mask_dir, photo_dir, root})
+        fs::remove(path, ec);
+
     app::FrameStencil stencil;
     stencil.detect_border = true;
     stencil.shrink = 0.3f;

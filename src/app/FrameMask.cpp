@@ -1127,19 +1127,20 @@ int64_t apply_frame_stencil(const FrameStencilRun& run,
 
         const CameraStencil& stencil = run.stencil.for_camera(rel);
         FrameMask fm = stencil.mask;
+        FrameMask aperture;
         BorderDetect border;
         if (stencil.detect_border) {
             BorderDetectOptions o = run.detect;
             o.shrink = stencil.shrink;
-            border = detect_fisheye_border(files, o);
-            // First, so the shapes drawn on top are applied to it in order.
-            if (border.found) fm.shapes.insert(fm.shapes.begin(), border.shape);
+            border = detect_fisheye_border(files, o, true, sinks.cancel);
+            if (border.found && run.intersect_border) aperture.shapes.push_back(border.shape);
+            else if (border.found) fm.shapes.insert(fm.shapes.begin(), border.shape);
         }
         if (sinks.resolved) sinks.resolved(rel, fm, border);
         // Nothing to draw AND nothing to fold in. A camera whose border was not
         // found still has to be walked when there are masks to read: leaving it
         // out is what leaves half a dataset in the other convention.
-        if (run.dry_run || (fm.empty() && merge_root.empty())) {
+        if (run.dry_run || (fm.empty() && aperture.empty() && merge_root.empty())) {
             seen += (int64_t)files.size();
             continue;
         }
@@ -1166,6 +1167,11 @@ int64_t apply_frame_stencil(const FrameStencilRun& run,
                 int dw = w, dh = h;
                 spirula::oriented_size(t.turns_cw, dw, dh);
                 if (!rasterize_frame_mask(fm, dw, dh, s.px, error)) return -1;
+                if (!aperture.empty()) {
+                    std::vector<uint8_t> limit;
+                    if (!rasterize_frame_mask(aperture, dw, dh, limit, error)) return -1;
+                    for (size_t i = 0; i < limit.size(); ++i) s.px[i] &= limit[i];
+                }
                 turn_pixels(inverse_turn(t), 1, s.px, dw, dh);
             }
             const std::string name = fs::path(f).stem().string() + ".png";

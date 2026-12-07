@@ -192,6 +192,7 @@ struct FrameStencilRun {
     bool flip_merge = false;
     FrameStencil stencil;
     BorderDetectOptions detect;
+    bool intersect_border = false;
     bool replace = false;      // ignore masks already in mask_dir
     bool dry_run = false;      // resolve the shapes and report, write nothing
     std::vector<std::string> skip_dirs;   // subtrees of image_dir not to walk
