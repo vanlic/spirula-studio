@@ -122,6 +122,7 @@ struct OptimGeoParams {
     uint32_t has_auxiliary_opacities;
     uint32_t surfel;  // per_splat_losses_bwd's
     uint32_t lidar_shape_bias;
+    uint32_t update_dc;
 };
 
 // Data gradient for a PRIMS-wide attribute: decode from the 16-bit
@@ -454,9 +455,7 @@ void fused_optim_3dgs_geometry(uint3 wg: SV_GroupID,
 
         }
 
-        // update features_dc (only under kNonShQuant; the fp32 path keeps
-        // the separate fused_adam_step launch for features_dc)
-        if (kNonShQuant != 0) {
+        if (kNonShQuant != 0 && p.update_dc != 0) {
             float3 fdc = float3(p.features_dc[3 * gid],
                                 p.features_dc[3 * gid + 1],
                                 p.features_dc[3 * gid + 2]);
@@ -542,8 +541,12 @@ void fused_optim_3dgs_geometry(uint3 wg: SV_GroupID,
         if (tid == 0 && blk_ok) p.nq_opacities_bounds[block_id] = nq_mm_opac;
         nq_mm_mean = oq_block_reduce_mm4(nq_mm_mean, tid);
         if (tid == 0 && blk_ok) p.nq_means_bounds[block_id] = nq_mm_mean;
-        nq_mm_dc = oq_block_reduce_mm4(nq_mm_dc, tid);
-        if (tid == 0 && blk_ok) p.nq_dc_bounds[block_id] = nq_mm_dc;
+        if (p.update_dc != 0) {
+            nq_mm_dc = oq_block_reduce_mm4(nq_mm_dc, tid);
+            if (tid == 0 && blk_ok) p.nq_dc_bounds[block_id] = nq_mm_dc;
+            if (inside)
+                oq_state_encode<3>(p.nq_dc_packed, gid, nq_g1_dc, nq_g2_dc, nq_mm_dc);
+        }
         if (inside) {
             oq_state_encode<3>(p.nq_scales_packed, gid, nq_g1_scale,
                                nq_g2_scale, nq_mm_scale);
@@ -553,8 +556,6 @@ void fused_optim_3dgs_geometry(uint3 wg: SV_GroupID,
                                nq_g2_opac, nq_mm_opac);
             oq_state_encode<3>(p.nq_means_packed, gid, nq_g1_mean,
                                nq_g2_mean, nq_mm_mean);
-            oq_state_encode<3>(p.nq_dc_packed, gid, nq_g1_dc, nq_g2_dc,
-                               nq_mm_dc);
         }
     }
 }

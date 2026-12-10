@@ -96,6 +96,7 @@ HEADER_SOURCES = dict([
          "BackgroundSphericalHarmonics.cu"),
     _fam("kernels/loss", "PerSplatLoss", "PerSplatLoss.cu"),
     _fam("kernels/loss", "PerPixelLoss", "PerPixelLoss.cu"),
+    _fam("kernels/loss", "LidarLoss", "LidarLoss.cu"),
     _fam("kernels/loss", "FusedSSIM", "FusedSSIM.cu"),
     _fam("kernels/loss", "PcaReg", "PcaReg.cu"),
     _fam("kernels/visualize", "Visualizer", "Visualizer.cu"),

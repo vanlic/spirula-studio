@@ -120,7 +120,9 @@ void check_resumable(const fs::path& ckpt_dir) {
 }
 
 
-TrainConfig config_from_json(const fs::path& config_json, TrainConfig c) {
+TrainConfig config_from_json(const fs::path& config_json, const TrainConfig* defaults) {
+    TrainConfig c;
+    if (defaults) c = *defaults;
     const JsonValue root = json_parse_file(config_json.string());
     // A run from before --scene-center trained uncentred; `auto` could move it.
     if (!root.find("scene_center")) c.scene_center = "none";

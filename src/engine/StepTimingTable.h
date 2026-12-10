@@ -190,6 +190,7 @@
   X("quantile.qt_find_row_max",                      Scope,       Scope) \
   X("quantile.qt_hist_pass",                         Scope,       Scope) \
   X("quantile.qt_select_pass",                       Scope,       Scope) \
+  X("lidar_loss.lidar_loss",                         Loss,        Fixed) \
   X("rasterize_bwd.rasterize_bwd_2d",                Backward,    SplatsPixels) \
   X("rasterize_bwd.rasterize_bwd_3dgut",             Backward,    SplatsPixels) \
   X("rasterize_bwd_nodepth.rasterize_bwd_3dgut_nodepth", Backward, SplatsPixels) \

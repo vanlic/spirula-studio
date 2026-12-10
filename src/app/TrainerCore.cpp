@@ -1153,6 +1153,8 @@ void TrainerSession::check_config() {
         cfg.use_calib_warp = false;
         cfg.refine_every = 0;
         cfg.pca_reg_neighbors = 0;
+        cfg.use_fused_proj_bwd_optim = false;
+        cfg.quantization_level = 0;
     }
     if (!cfg.lidar_scan.empty() || !cfg.lidar_poses.empty()) {
         if (cfg.lidar_scan.empty() || cfg.lidar_poses.empty() ||
@@ -1163,9 +1165,7 @@ void TrainerSession::check_config() {
             cfg.orientation_method = "none";
             cfg.center_method = "none";
             cfg.relative_scale = 1.0f;
-            cfg.use_fused_proj_bwd_optim = false;
             cfg.use_per_splat_bias_correction = true;
-            cfg.quantization_level = 0;
         }
     }
     if (std::string what = train_config_error(cfg); !what.empty())

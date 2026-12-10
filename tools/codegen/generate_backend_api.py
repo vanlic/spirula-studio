@@ -54,9 +54,9 @@ MODULES = {
     ),
     "Loss.h": (
         ["kernels/loss/FusedSSIM.cuh", "kernels/loss/PerPixelLoss.cuh", "kernels/loss/PerSplatLoss.cuh",
-         "kernels/loss/PcaReg.cuh"],
+         "kernels/loss/PcaReg.cuh", "kernels/loss/LidarLoss.cuh"],
         "Fused SSIM, multi-scale per-pixel losses, per-splat losses, the"
-        " local-PCA neighbourhood regularizer.",
+        " local-PCA neighbourhood regularizer, and LiDAR depth loss.",
     ),
     "Background.h": (
         ["kernels/background/BackgroundSphericalHarmonics.cuh"],

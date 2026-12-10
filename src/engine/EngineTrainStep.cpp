@@ -8,6 +8,7 @@
 #include "core/Env.h"
 #include "engine/EngineCommon.h"
 #include "engine/EngineState.h"
+#include "kernels/loss/LidarLoss.cuh"
 #include "shaders/screen_layout.h"
 
 #include <cstdio>
@@ -123,11 +124,14 @@ float engine_train_lidar_view(const LidarTrainingView& view, float weight,
     constexpr float focal = LidarTrainingView::focal;
     constexpr float half = size * 0.5f;
     const float intr[] = {focal, focal, half, half};
+    const float distortion[kCameraDistortionParams] = {};
     set_camera_params(size, size, "PINHOLE", "NONE",
                       {(uint64_t)view.viewmat.data(), 4, {1, 4, 4}},
-                      {(uint64_t)intr, 4, {1, 4}}, {0, 4, {1, 0}});
+                      {(uint64_t)intr, 4, {1, 4}},
+                      {(uint64_t)distortion, 4, {1, kCameraDistortionParams}});
     auto& e = engine();
-    e.optim.use_fused_proj_bwd_optim = false;
+    e.optim.use_fused_proj_bwd_optim =
+        _engine_resolve_managed_optimizer(cfg.optim).use_fused_proj_bwd_optim;
     e.fwd.tile_active = DeviceVector<int32_t>();
     e.fwd.accum_weight = DeviceVector<float>();
     e.fwd.accum_mode = DensifyAccumMode::None;
@@ -136,6 +140,12 @@ float engine_train_lidar_view(const LidarTrainingView& view, float weight,
     _set_cur_cam_indices({0, 0, {}});
     _engine_arm_step_forward(cfg, primitive, {}, false);
     e.fwd.skip_depth_pending = false;
+    e.fwd.image_fmt_pending = PixelFormat::F32;
+    static_assert(sizeof(LidarTrainingView::Sample) == 3 * sizeof(float));
+    DeviceVector<float> samples;
+    samples.resize_dynamic(VramCategory::Other, "eng.lidar_samples", 3 * view.samples.size());
+    backend::memcpy_async(samples.data_ptr(), view.samples.data(), samples.size() * sizeof(float),
+                          backend::MemcpyKind::HostToDevice, backend::kDefaultStream);
     {
         struct RestoreBackground {
             bool& flag;
@@ -146,61 +156,36 @@ float engine_train_lidar_view(const LidarTrainingView& view, float weight,
         forward_3dgs(primitive, 0, packed, false, 0);
     }
     const auto& depth = std::get<1>(e.fwd.renders);
-    if (!depth.data_ptr()) return 0.0f;
-
-    std::vector<float> ray(size * size), T(size * size), axial(size * size);
-    std::vector<float> grad_depth(size * size), grad_T(size * size), grad_rgb(3 * size * size);
-    backend::memcpy_sync(ray.data(), depth.data_ptr(), ray.size() * sizeof(float),
-                         backend::MemcpyKind::DeviceToHost);
-    backend::memcpy_sync(T.data(), e.fwd.render_Ts.data_ptr(), T.size() * sizeof(float),
-                         backend::MemcpyKind::DeviceToHost);
-    for (int i = 0; i < size * size; ++i) {
-        const float x = (i % size + 0.5f - half) / focal;
-        const float y = (i / size + 0.5f - half) / focal;
-        axial[i] = 1.0f / std::sqrt(1 + x * x + y * y);
+    if (!depth.data_ptr()) {
+        backend::stream_synchronize(backend::kDefaultStream);
+        return 0.0f;
     }
 
-    const float frame_weight = weight / float(view.frame_points);
-    double loss = 0;
-    for (const auto& p : view.samples) {
-        const float x = std::clamp(p.u - 0.5f, 0.0f, float(size - 1));
-        const float y = std::clamp(p.v - 0.5f, 0.0f, float(size - 1));
-        const int x0 = int(x), y0 = int(y);
-        const int x1 = std::min(x0 + 1, size - 1), y1 = std::min(y0 + 1, size - 1);
-        const float dx = x - x0, dy = y - y0;
-        const int pixel[] = {y0 * size + x0, y0 * size + x1, y1 * size + x0, y1 * size + x1};
-        const float mix[] = {(1 - dx) * (1 - dy), dx * (1 - dy), (1 - dx) * dy, dx * dy};
-        float prediction = 0;
-        for (int j = 0; j < 4; ++j) {
-            const int i = pixel[j];
-            const float alpha = T[i] < 0.01f ? 1.0f : 1.0f - T[i];
-            prediction += mix[j] * alpha * axial[i] * ray[i];
-        }
-        const float err = prediction - p.z;
-        const float w = frame_weight / (1.0f - 0.4f * p.z + 0.1f * p.z * p.z);
-        loss += 0.1f * w * std::log1p(10.0f * std::abs(err));
-        const float g = w * float((err > 0) - (err < 0)) / (1 + 10 * std::abs(err));
-        for (int j = 0; j < 4; ++j) {
-            const int i = pixel[j];
-            const float derivative = g * mix[j] * axial[i];
-            const bool cumulative = T[i] >= 0.01f;
-            grad_depth[i] += derivative * (cumulative ? 1.0f - T[i] : 1.0f);
-            if (cumulative) grad_T[i] -= derivative * ray[i];
-        }
-    }
-    engine_backward_from_render_grad({(uint64_t)grad_rgb.data(), 4, {1, size, size, 3}},
-                                     {(uint64_t)grad_depth.data(), 4, {1, size, size, 1}},
-                                     {(uint64_t)grad_T.data(), 4, {1, size, size, 1}});
+    auto v_rgb = _pool_tv(PoolSlot::EngVRgb, 1, size, size, 3);
+    auto v_depth = _pool_tv(PoolSlot::EngVDepth, 1, size, size, 1);
+    auto v_T = _pool_tv(PoolSlot::EngVTs, 1, size, size, 1);
+    DeviceVector<float> loss;
+    loss.resize_dynamic(VramCategory::Other, "eng.lidar_loss", 1);
+    backend::memset_async((void*)std::get<0>(v_rgb), 0, 3 * size * size * sizeof(float),
+                          backend::kDefaultStream);
+    lidar_loss_forward_backward(samples.data_ptr(), uint32_t(view.samples.size()), size, focal,
+        weight / float(view.frame_points), depth.data_ptr(), e.fwd.render_Ts.data_ptr(),
+        (float*)std::get<0>(v_depth), (float*)std::get<0>(v_T), loss.data_ptr());
+    static AsyncReadout<float> loss_readout(1);
+    loss_readout.issue(loss.data_ptr());
+    _engine_backward_from_device_render_grad(v_rgb, v_depth, v_T, true);
     OptimConfig optim;
     optim.lidar_update = true;
+    optim.sh_optim_bits = cfg.optim.sh_optim_bits;
     optim.sh_value_bits = cfg.optim.sh_value_bits;
-    optim.use_per_splat_bias_correction = true;
+    optim.non_sh_optim_bits = cfg.optim.non_sh_optim_bits;
+    optim.use_per_splat_bias_correction = cfg.optim.use_per_splat_bias_correction;
     optim.lr_means = cfg.optim.lr_means;
     optim.lr_quats = cfg.optim.lr_quats;
     optim.lr_scales = cfg.optim.lr_scales;
     optim.lr_opacities = cfg.optim.lr_opacities;
     engine_optim_step(step, optim);
-    return float(loss);
+    return *loss_readout.read_previous();
 }
 
 void _engine_step_image_stages(TorchTensorView cam_indices) {

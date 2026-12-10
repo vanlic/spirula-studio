@@ -698,7 +698,7 @@ void engine_fused_proj_bwd_optim_step(int step, const OptimConfig& cfg) {
 
 void engine_optim_step(int step, const OptimConfig& cfg) {
     StepTimingScope timing(StepPart::Optimizer, StepScale::Splats);
-    if (engine().optim.use_fused_proj_bwd_optim) {
+    if (engine().optim.use_fused_proj_bwd_optim && !cfg.lidar_update) {
         engine_fused_proj_bwd_optim_step(step, cfg);
         return;
     }
@@ -742,12 +742,14 @@ void engine_optim_step(int step, const OptimConfig& cfg) {
         non_sh_optim.quats_packed       = engine().optim.quats_quant_state_fpbo.packed_ptr();
         non_sh_optim.scales_packed      = engine().optim.scales_quant_state_fpbo.packed_ptr();
         non_sh_optim.opacities_packed   = engine().optim.opacities_quant_state_fpbo.packed_ptr();
-        non_sh_optim.features_dc_packed = engine().optim.features_dc_quant_state_fpbo.packed_ptr();
         non_sh_optim.means_bounds       = engine().optim.means_quant_state_fpbo.bounds_ptr();
         non_sh_optim.quats_bounds       = engine().optim.quats_quant_state_fpbo.bounds_ptr();
         non_sh_optim.scales_bounds      = engine().optim.scales_quant_state_fpbo.bounds_ptr();
         non_sh_optim.opacities_bounds   = engine().optim.opacities_quant_state_fpbo.bounds_ptr();
-        non_sh_optim.features_dc_bounds = engine().optim.features_dc_quant_state_fpbo.bounds_ptr();
+        if (!cfg.lidar_update) {
+            non_sh_optim.features_dc_packed = engine().optim.features_dc_quant_state_fpbo.packed_ptr();
+            non_sh_optim.features_dc_bounds = engine().optim.features_dc_quant_state_fpbo.bounds_ptr();
+        }
     }
 
     // Densification world-grad score output. Allocated (pool-backed) only

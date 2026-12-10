@@ -156,6 +156,7 @@ __global__ void fused_optim_3dgs_geometry_kernel(
 
     const int64_t idx = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
     bool inside = (idx < numel);
+    const bool update_dc = non_sh_quant && non_sh.features_dc_packed != nullptr;
 
     [[maybe_unused]] float3 nq_g1_scale = make_float3(0.f), nq_g2_scale = make_float3(0.f);
     [[maybe_unused]] float4 nq_g1_quat  = make_float4(0.f), nq_g2_quat  = make_float4(0.f);
@@ -381,9 +382,7 @@ __global__ void fused_optim_3dgs_geometry_kernel(
             depth.states[idx] = projective_state;
         }
 
-        // update features_dc (only when non_sh_quant is on; the fp32 path
-        // keeps the separate fused_adam_step launch for features_dc).
-        if constexpr (non_sh_quant) {
+        if (update_dc) {
             float3 fdc  = features_dc[idx];
             float3 gd_dc;
             if (gq.dc_packed) { float _v[3]; gradq::Codec<16>::decode(gq.dc_packed, (int64_t)3*idx, 3, gq.dc_bounds[blockIdx.x], _v); gd_dc = make_float3(_v[0], _v[1], _v[2]); }
@@ -449,14 +448,18 @@ __global__ void fused_optim_3dgs_geometry_kernel(
         if (threadIdx.x == 0) non_sh.opacities_bounds[blockIdx.x] = nq_mm_opac;
         nq_mm_mean = _optim_block_reduce_minmax_f4<BLOCK_SIZE>(nq_mm_mean);
         if (threadIdx.x == 0) non_sh.means_bounds[blockIdx.x] = nq_mm_mean;
-        nq_mm_dc = _optim_block_reduce_minmax_f4<BLOCK_SIZE>(nq_mm_dc);
-        if (threadIdx.x == 0) non_sh.features_dc_bounds[blockIdx.x] = nq_mm_dc;
+        if (update_dc) {
+            nq_mm_dc = _optim_block_reduce_minmax_f4<BLOCK_SIZE>(nq_mm_dc);
+            if (threadIdx.x == 0) non_sh.features_dc_bounds[blockIdx.x] = nq_mm_dc;
+            if (inside)
+                _OptimNonShQ<3>::encode(non_sh.features_dc_packed, idx, (float*)&nq_g1_dc,
+                                        (float*)&nq_g2_dc, nq_mm_dc);
+        }
         if (inside) {
             _OptimNonShQ<3>::encode(non_sh.scales_packed,      idx, (float*)&nq_g1_scale, (float*)&nq_g2_scale, nq_mm_scale);
             _OptimNonShQ<4>::encode(non_sh.quats_packed,       idx, (float*)&nq_g1_quat,  (float*)&nq_g2_quat,  nq_mm_quat);
             _OptimNonShQ<1>::encode(non_sh.opacities_packed,   idx, &nq_g1_opac,          &nq_g2_opac,          nq_mm_opac);
             _OptimNonShQ<3>::encode(non_sh.means_packed,       idx, (float*)&nq_g1_mean,  (float*)&nq_g2_mean,  nq_mm_mean);
-            _OptimNonShQ<3>::encode(non_sh.features_dc_packed, idx, (float*)&nq_g1_dc,    (float*)&nq_g2_dc,    nq_mm_dc);
         }
     }
 }

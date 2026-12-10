@@ -267,10 +267,8 @@ struct SplatOptim {
     // `sh_quant_state`. Allocated only when use_fused_proj_bwd_optim + sh_optim_bits!=32.
     QuantizedAdamState<8, 256> sh_quant_state_fpbo;
 
-    // Non-SH Adam-state quantization (FPBO-only). One quant state per
-    // attribute; each holds (cells = N * primitives_per_splat) packed bytes
-    // and (bounds = ceil(N / kFpboBlock)) float4 bounds. Allocated only when
-    // use_fused_proj_bwd_optim + non_sh_optim_bits != 32.
+    // Fused and separate geometry updates share the same non-SH codec.
+    // Each attribute stores one bound per 256 splats.
     QuantizedAdamState<16, 256> means_quant_state_fpbo;            // 3 prim/splat
     QuantizedAdamState<16, 256> quats_quant_state_fpbo;            // 4 prim/splat
     QuantizedAdamState<16, 256> scales_quant_state_fpbo;           // 3 prim/splat
@@ -296,9 +294,8 @@ struct SplatOptim {
     int64_t last_num_dead      = 0;
     int64_t last_num_relocated = 0;
 
-    // Set per-step from cfg.optim.use_fused_proj_bwd_optim before forward/loss
-    // so engine_compute_loss_backward knows to skip projection_*_backward and
-    // stash v_splats_s for the subsequent fused projection-bwd-and-optim call.
+    // Photo backward policy selects the SH state layout for both updates.
+    // LiDAR keeps that layout while running a separate geometry backward pass.
     bool   use_fused_proj_bwd_optim = false;
     // Mirrors use_fused_proj_bwd_optim at the time _ensure_optim_state last
     // ran. Drives reallocation when the fused flag flips between steps (the

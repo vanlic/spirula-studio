@@ -934,6 +934,20 @@ public:
         return std::min(bs, (int64_t)_train_indices.size());
     }
 
+    bool may_pack_train_groups() const {
+        const int64_t batch = max_input_batch_size();
+        if (batch <= 1) return false;
+        int64_t smallest = batch;
+        for (const auto& group : _train_groups) {
+            if (group.K > 1 || group.redistort) continue;
+            const int64_t tail = _cfg.deficit_sampling ? 1 : group.indices.size() % batch;
+            if (tail == 0) continue;
+            if (smallest + tail <= batch) return true;
+            smallest = std::min(smallest, tail);
+        }
+        return false;
+    }
+
     bool has_masks()   const {
         return (_cfg.load_masks && !_mask_filenames.empty()) || _has_synth_masks;
     }
@@ -2770,6 +2784,7 @@ bool      DataManager::has_masks()      const              { return _impl->has_m
 bool      DataManager::has_depths()     const              { return _impl->has_depths(); }
 bool      DataManager::has_normals()    const              { return _impl->has_normals(); }
 int64_t   DataManager::max_input_batch_size() const         { return _impl->max_input_batch_size(); }
+bool      DataManager::may_pack_train_groups() const        { return _impl->may_pack_train_groups(); }
 int       DataManager::max_face_passes() const              { return _impl->max_face_passes(); }
 int       DataManager::last_train_divisor() const           { return _impl->last_train_divisor(); }
 void      DataManager::set_view_stats(std::vector<float> cam_sum, std::vector<uint32_t> cam_cnt) {

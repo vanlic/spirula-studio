@@ -23,6 +23,10 @@ struct DensifyConfig;
 struct OptimConfig;
 struct PcaRegConfig;
 
+void _engine_backward_from_device_render_grad(TorchTensorView v_rgb, TorchTensorView v_depth,
+                                              TorchTensorView v_Ts, bool lidar_update = false);
+OptimConfig _engine_resolve_managed_optimizer(const OptimConfig& cfg);
+
 // The local-PCA regularizer's gradient, between the backward and the optim
 // step that consumes it; its loss terms go into `loss_dict` (EnginePcaReg.cpp).
 void engine_pca_reg_step(int step, const PcaRegConfig& cfg,

@@ -112,52 +112,16 @@ void engine_read_view_stats(std::vector<float>& cam_sum, std::vector<uint32_t>& 
 // The stats a DataManager epoch draws on are at most this many steps old.
 static constexpr int kViewStatsPushEvery = 100;
 
-// Resolve the `split_batch` + `use_fused_proj_bwd_optim` conflict. Both
-// turned on at once is an inconsistency: split_batch loops over single
-// cameras and accumulates atomicAdd into world-grad buffers, whereas FPBO
-// folds projection-bwd into the optim kernel and never materializes those
-// buffers. If we know (from the DataManager) that the post-split batch
-// size will always be 1, split_batch is a no-op and FPBO is the correct
-// choice. Otherwise the user wants the memory win of split_batch and we
-// must turn FPBO off. Prints a one-shot warning describing the choice.
-static EngineStepConfig _resolve_split_vs_fpbo(const EngineStepConfig& cfg,
-                                               int64_t max_batch_known,
-                                               int max_face_passes) {
-    // Faces of unequal size are rendered one pass per size, which accumulates
-    // grad across passes -- the very thing FPBO cannot do.
-    if (max_face_passes > 1) {
-        EngineStepConfig out = cfg;
-        out.optim.use_fused_proj_bwd_optim = false;
-        return out;
-    }
-    if (!cfg.optim.split_batch || !cfg.optim.use_fused_proj_bwd_optim)
-        return cfg;
-    EngineStepConfig out = cfg;
-    static bool warned = false;
-    // max_batch_known == -1 -> caller couldn't determine ahead of time;
-    // treat as "may exceed 1" so the user gets the memory-safe path.
-    bool batch_le_one = (max_batch_known > 0 && max_batch_known <= 1);
-    if (batch_le_one) {
-        out.optim.split_batch = false;
-        if (!warned) {
-            #if 0
-            fprintf(stderr, "[spirula] %s\n",
-                    spirula::i18n::msg::log::warn_split_batch_noop.get());
-            #endif
-            warned = true;
-        }
-    } else {
-        out.optim.use_fused_proj_bwd_optim = false;
-        if (!warned) {
-            #if 0
-            fprintf(stderr, "[spirula] %s\n",
-                    spirula::i18n::format(
-                        spirula::i18n::msg::log::warn_fpbo_incompatible,
-                        {(long long)max_batch_known}).c_str());
-            #endif
-            warned = true;
-        }
-    }
+// Select one layout for the whole run. Repacking a single step would reset Adam.
+OptimConfig _engine_resolve_managed_optimizer(const OptimConfig& cfg) {
+    const auto& dm = engine().dm;
+    if (!dm || !cfg.use_fused_proj_bwd_optim) return cfg;
+    OptimConfig out = cfg;
+    if (dm->max_face_passes() > 1 || dm->may_pack_train_groups() ||
+        (cfg.split_batch && dm->max_input_batch_size() != 1))
+        out.use_fused_proj_bwd_optim = false;
+    else
+        out.split_batch = false;
     return out;
 }
 
@@ -329,12 +293,8 @@ std::map<std::string, float> engine_train_step_managed(
             "call engine_setup_data_manager(...) first.");
     }
 
-    // Resolve split_batch vs FPBO using the DataManager's view of the
-    // dataset (max train batch size × max K). Done once per session via
-    // the static warned flag inside the helper.
-    EngineStepConfig cfg = _resolve_split_vs_fpbo(
-        cfg_in, engine().dm->max_input_batch_size(),
-        engine().dm->max_face_passes());
+    EngineStepConfig cfg = cfg_in;
+    cfg.optim = _engine_resolve_managed_optimizer(cfg.optim);
 
     if (engine().visit.enabled && step % kViewStatsPushEvery == 0 && step > 0) {
         std::vector<float> sum; std::vector<uint32_t> cnt;

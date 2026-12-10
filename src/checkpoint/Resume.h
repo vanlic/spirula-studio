@@ -30,7 +30,8 @@ void check_resumable(const std::filesystem::path& ckpt_dir);
 
 // A run's config.json -> TrainConfig. Missing keys keep the given defaults,
 // except old runs without a scene_center setting load uncentred.
-TrainConfig config_from_json(const std::filesystem::path& config_json, TrainConfig defaults = {});
+TrainConfig config_from_json(const std::filesystem::path& config_json,
+                             const TrainConfig* defaults = nullptr);
 
 // Explicit flags override the preset, which overrides the saved configuration.
 TrainConfig build_resume_config(const TrainConfig& cli,

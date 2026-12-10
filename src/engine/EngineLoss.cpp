@@ -17,9 +17,9 @@
 #include <vector>
 
 
-static void _alloc_grad_buffers() {
+static void _alloc_grad_buffers(bool lidar_update = false) {
     int64_t N = engine().max_num_splats;
-    int64_t K = engine().num_sh;
+    int64_t K = lidar_update && engine().sb_lobes == 0 ? 0 : engine().num_sh;
 
     // Fused projection-bwd+optim folds the world-grad accumulation directly
     // into the optimizer step's local registers. For 3dgs / mip, raster_*_bwd
@@ -29,7 +29,7 @@ static void _alloc_grad_buffers() {
     // mean / quat / scale into the WORLD buffer (see Primitive3DGUT.cuh
     // FragmentBwd::atomicStore), so those three slots must remain allocated;
     // opacity/dc/sh still go via the screen buffer or the fused optim path.
-    if (engine().optim.use_fused_proj_bwd_optim) {
+    if (engine().optim.use_fused_proj_bwd_optim && !lidar_update) {
         bool need_world_geom = engine_primitive_eval3d(engine().primitive);
         if (need_world_geom) {
             engine().grad.means.resize(PoolSlot::EngVMeans, N);
@@ -125,14 +125,9 @@ static void _alloc_grad_buffers() {
 }
 
 
-// Shared rasterization + projection backward tail. Consumes the per-pixel
-// output cotangents (v_render_rgb [C,H,W,3], v_render_depth / v_render_Ts
-// [C,H,W,1]; device pool buffers) and writes per-splat gradients into
-// engine().grad.* (plus the fused-path screen-space stash where applicable).
-// Callers must have run _alloc_grad_buffers() first. Used by the loss-driven
-// backward and by the direct cotangent-injection entrypoint
-// (engine_backward_from_render_grad).
+// Callers must allocate matching gradient buffers before entering the backward pass.
 static void _engine_raster_proj_backward(
+    bool lidar_update,
     TorchTensorView v_render_rgb,
     TorchTensorView v_render_depth,
     TorchTensorView v_render_Ts_tv,
@@ -181,8 +176,9 @@ static void _engine_raster_proj_backward(
     // fused or quantized, empty for 3dgs/mip (screen-only raster) and mean/quat/
     // scale alone for 3dgut or quantized fp32_geometry.
     const bool grad_q = engine().grad.quantize_grad;
+    const bool fused = engine().optim.use_fused_proj_bwd_optim && !lidar_update;
     std::vector<DeviceTensorFloatND> v_splats_w;
-    if (!engine().optim.use_fused_proj_bwd_optim && !grad_q) {
+    if (!fused && !grad_q) {
         DeviceTensorFloatND v_fnd_opac;
         {
             TorchTensorView opac_tv((uint64_t)engine().grad.opacities.data_ptr(), 4,
@@ -309,9 +305,9 @@ static void _engine_raster_proj_backward(
     // In fused-proj-bwd-optim mode the projection backward is folded into the
     // optimizer step; we just stash the screen-space gradients for that call.
     engine().fwd.v_splats_s = v_splats_s_out;
-    engine_observe_projective_depth();
+    if (!lidar_update) engine_observe_projective_depth();
     StepTimingScope proj_timing(StepPart::Backward, StepScale::Splats);
-    if (!engine().optim.use_fused_proj_bwd_optim) {
+    if (!fused) {
         // SH VALUE-quant: when active in non-FPBO mode, project_vjp reads
         // the source SH via the codec instead of fp32 features_sh (which is
         // unallocated). Pick the (packed, bounds) buffer + bounds-cell
@@ -410,12 +406,7 @@ static void _engine_raster_proj_backward(
 }
 
 
-// Backward from caller-supplied output cotangents (the vjp seed), bypassing the
-// loss computation entirely. Mirrors the old per-kernel
-// renderer.backward(v_render_colors, v_render_Ts): copies host (or device)
-// v_render_* into pool buffers, then runs the shared raster + projection
-// backward. Per-splat gradients land in engine().grad.* (read back with
-// engine_copy_grads_to_host). forward_3dgs must have run first.
+// The caller must have rendered the view before supplying its cotangents.
 void engine_backward_from_render_grad(
     TorchTensorView v_render_rgb,    // [C, H, W, 3] float32
     TorchTensorView v_render_depth,  // [C, H, W, 1] float32
@@ -423,11 +414,6 @@ void engine_backward_from_render_grad(
 ) {
     if (std::get<0>(engine().fwd.renders).data_ptr() == nullptr)
         throw std::runtime_error("engine_backward_from_render_grad: forward_3dgs must be called first");
-
-    // Cotangent-injection / grad-readback path: keep grad fp32 so host readback
-    // (engine_copy_grads_to_host) sees dense buffers, not the packed codec.
-    engine().grad.quantize_grad = false;
-    _alloc_grad_buffers();
 
     int64_t C = engine().camera.num;
     int64_t H = engine().camera.height;
@@ -446,9 +432,14 @@ void engine_backward_from_render_grad(
     backend::memcpy_sync((void*)std::get<0>(v_Ts_buf),    (void*)std::get<0>(v_render_Ts),
                (size_t)C * H * W * 1 * sizeof(float), backend::MemcpyKind::Auto);
 
-    DeviceTensor3D<float> accum_weight_map;  // empty: no loss-map weighting
-    _engine_raster_proj_backward(v_rgb_buf, v_depth_buf, v_Ts_buf, accum_weight_map,
-                                 DensifyAccumMode::None);
+    _engine_backward_from_device_render_grad(v_rgb_buf, v_depth_buf, v_Ts_buf);
+}
+
+void _engine_backward_from_device_render_grad(TorchTensorView v_rgb, TorchTensorView v_depth,
+                                              TorchTensorView v_Ts, bool lidar_update) {
+    engine().grad.quantize_grad = false;
+    _alloc_grad_buffers(lidar_update);
+    _engine_raster_proj_backward(lidar_update, v_rgb, v_depth, v_Ts, {}, DensifyAccumMode::None);
 }
 
 
@@ -918,7 +909,7 @@ static std::map<std::string, float> _engine_loss(
     if (compute_loss_map && _tv_valid(loss_map_buf)) {
         accum_weight_map = DeviceTensor3D<float>(loss_map_buf);
     }
-    _engine_raster_proj_backward(
+    _engine_raster_proj_backward(false,
         pixel_grads.v_render_rgb,
         pixel_grads.v_render_depth,
         pixel_grads.v_render_Ts,

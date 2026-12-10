@@ -448,9 +448,9 @@ struct OptimGeoParams {
     uint32_t has_steps, has_densify_score, numel, wgs_per_row, has_visit,
         skip_unrendered_reg;
     uint32_t has_auxiliary_opacities;
-    uint32_t surfel, lidar_shape_bias;
+    uint32_t surfel, lidar_shape_bias, update_dc, _pad0;
 };
-static_assert(sizeof(OptimGeoParams) == 48 * 8 + 34 * 4,
+static_assert(sizeof(OptimGeoParams) == 48 * 8 + 36 * 4,
               "params layout must match the slang struct");
 
 int64_t tv_numel(const TorchTensorView& tv) {
@@ -682,6 +682,7 @@ void fused_optim_3dgs_geometry(
     p.nq_scales_packed = vkk::or_fallback(non_sh.scales_packed);
     p.nq_opacities_packed = vkk::or_fallback(non_sh.opacities_packed);
     p.nq_dc_packed = vkk::or_fallback(non_sh.features_dc_packed);
+    p.update_dc = non_sh.features_dc_packed ? 1u : 0u;
     p.nq_means_bounds = vkk::or_fallback(non_sh.means_bounds);
     p.nq_quats_bounds = vkk::or_fallback(non_sh.quats_bounds);
     p.nq_scales_bounds = vkk::or_fallback(non_sh.scales_bounds);

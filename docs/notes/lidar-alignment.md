@@ -74,8 +74,11 @@ shortest, reversing the short-axis nudge when the log-scale span exceeds 8.
 It leaves spherical scales alone and applies a small downward opacity-logit
 bias. The nudges use the step's learning rates independently of the residual
 and Adam moments.
-Inside this mode the trainer keeps the model in metric space and uses the
-non-fused, float32 optimizer. `--lidar-weight 0` leaves normal training active.
+The model stays in metric space. In joint runs the photo batch layout selects
+the fused or separate optimizer, and both updates use that layout's Adam
+state and the configured quantization level. The LiDAR pass uses separate
+projection backward and updates geometry only. `--lidar-weight 0` leaves
+normal training active.
 
 ## One-click Zhizhi reconstruction
 

@@ -379,7 +379,7 @@ void SplatViewer::run(std::string path) {
         std::error_code ec;
         if (fs::is_regular_file(cfg_path, ec)) {
             try {
-                TrainConfig run_cfg = ckpt::config_from_json(cfg_path, cfg);
+                TrainConfig run_cfg = ckpt::config_from_json(cfg_path, &cfg);
                 if (run_cfg.primitive.empty()) run_cfg.primitive = cfg.primitive;
                 cfg = std::move(run_cfg);
                 log(format(msg::viewer_using_run_config, {cfg_path.string()}));
