@@ -3,7 +3,9 @@
 
 #include "engine/Engine.h"
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include "engine/EngineInternal.h"
 #include "core/Env.h"
 #include "engine/EngineCommon.h"
@@ -117,6 +119,32 @@ void _engine_arm_step_forward(const EngineStepConfig& cfg,
     engine().background.match_luma_pending = cfg.background.match_luminance;
 }
 
+static void set_lidar_tiles(const LidarTrainingView& view) {
+    auto& mask = engine().fwd.tile_active;
+    mask = DeviceVector<int32_t>();
+    if (spirula::env_on("NO_TILE_SKIP")) return;
+    constexpr int size = LidarTrainingView::size;
+    const int level = engine_bin_macro_log2();
+    const int width = bin_tile_x(level), height = bin_tile_y(level);
+    const int cols = (size + width - 1) / width;
+    std::vector<int32_t> active(cols * ((size + height - 1) / height), 0);
+    // Include all four pixel centers read by lidar_point_loss, including across tile edges.
+    for (const auto& sample : view.samples) {
+        if (!std::isfinite(sample.u) || !std::isfinite(sample.v)) return;
+        const int x = (int)std::clamp(sample.u - 0.5f, 0.0f, float(size - 1));
+        const int y = (int)std::clamp(sample.v - 0.5f, 0.0f, float(size - 1));
+        const int right = std::min(x + 1, size - 1) / width;
+        const int bottom = std::min(y + 1, size - 1) / height;
+        for (int row = y / height; row <= bottom; ++row)
+            for (int col = x / width; col <= right; ++col)
+                active[row * cols + col] = 1;
+    }
+    if (std::find(active.begin(), active.end(), 0) == active.end()) return;
+    mask.resize(PoolSlot::IsectTileActive, active.size());
+    backend::memcpy_sync(mask.data_ptr(), active.data(), active.size() * sizeof(int32_t),
+                         backend::MemcpyKind::HostToDevice);
+}
+
 float engine_train_lidar_view(const LidarTrainingView& view, float weight,
                               int step, const std::string& primitive, bool packed,
                               const EngineStepConfig& cfg) {
@@ -132,7 +160,7 @@ float engine_train_lidar_view(const LidarTrainingView& view, float weight,
     auto& e = engine();
     e.optim.use_fused_proj_bwd_optim =
         _engine_resolve_managed_optimizer(cfg.optim).use_fused_proj_bwd_optim;
-    e.fwd.tile_active = DeviceVector<int32_t>();
+    set_lidar_tiles(view);
     e.fwd.accum_weight = DeviceVector<float>();
     e.fwd.accum_mode = DensifyAccumMode::None;
     e.fwd.score_pending = false;

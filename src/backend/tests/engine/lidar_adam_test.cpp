@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 
@@ -74,7 +75,12 @@ void check_steps(int expected, bool fused, bool quantized) {
             "Adam update count reset or advanced out of order");
 }
 
-void check(bool fused, bool quantized) {
+struct LidarSnapshot {
+    std::vector<float> loss_and_moments;
+    int64_t intersections = 0;
+};
+
+void check(bool fused, bool quantized, LidarSnapshot* snapshot = nullptr) {
     engine_reset();
     LidarTrainingView lidar;
     lidar.viewmat = {{{1,0,0,0}, {0,1,0,0}, {0,0,1,0}, {0,0,0,1}}};
@@ -123,6 +129,24 @@ void check(bool fused, bool quantized) {
         require(std::isfinite(loss) && loss > 0, "Invalid LiDAR loss");
     };
 
+    if (snapshot) {
+        lidar.samples = {{128.0f, 128.0f, 2.8f}, {0.1f, 255.9f, 3.0f}};
+        auto& output = snapshot->loss_and_moments;
+        output.push_back(engine_train_lidar_view(lidar, 0.25f, 0, "3dgs", true, cfg));
+        snapshot->intersections = engine().isect_last_count;
+        const auto copy = [&](const auto& values) {
+            const size_t bytes = values.size() * sizeof(*values.data_ptr());
+            const size_t offset = output.size();
+            output.resize(offset + bytes / sizeof(float));
+            backend::memcpy_sync(output.data() + offset, values.data_ptr(), bytes,
+                                 backend::MemcpyKind::DeviceToHost);
+        };
+        copy(engine().optim.g1_means);
+        copy(engine().optim.g1_quats);
+        copy(engine().optim.g1_scales);
+        copy(engine().optim.g1_opacities);
+        return;
+    }
     lidar_step(0);
     check_steps(1, fused, quantized);
     photo_step(0);
@@ -152,6 +176,22 @@ int main() {
             }
         }
     }
+    LidarSnapshot masked, dense;
+    for (bool skip : {true, false}) {
+#ifdef _WIN32
+        _putenv_s("SS_NO_TILE_SKIP", skip ? "0" : "1");
+#else
+        setenv("SS_NO_TILE_SKIP", skip ? "0" : "1", 1);
+#endif
+        check(false, false, skip ? &masked : &dense);
+    }
+    require(masked.intersections > 0 && masked.intersections < dense.intersections,
+            "LiDAR mask did not cull intersections");
+    const auto& reference = dense.loss_and_moments;
+    require(masked.loss_and_moments.size() == reference.size(), "LiDAR gradient size mismatch");
+    for (size_t i = 0; i < reference.size(); ++i)
+        require(std::abs(masked.loss_and_moments[i] - reference[i]) <= 1e-6f + 1e-4f * std::abs(reference[i]),
+                "Masked LiDAR loss or geometry Adam moment differs from dense rendering");
     engine_reset();
     return 0;
 }
