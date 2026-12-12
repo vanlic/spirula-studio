@@ -4,19 +4,10 @@
 #include <core/Tensor.h>
 #include "core/ColorBasis.h"
 #include "core/ColorTrustState.h"
+#include "core/LidarJointState.h"
 #include "core/NonShQuantState.h"
 #include "core/SplatVisitState.h"
 #include "kernels/projection/ProjectionBwdQuantGrad.cuh"   // GradQuantBuffers
-
-struct LidarOptim {
-    bool shape_bias;
-    bool antialiased;
-    const int32_t* rows;
-    const float* screen;
-    const float* viewmat;
-    const float4* intrinsics;
-    int size;
-};
 
 
 /* == AUTO HEADER GENERATOR - DO NOT EDIT THIS LINE OR ANYTHING BELOW THIS LINE == */

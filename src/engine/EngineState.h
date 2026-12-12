@@ -6,6 +6,7 @@
 // bilagrid_rgb/depth/normal, ppisp). The singleton lives in EngineState.cpp.
 
 #include "core/ColorBasis.h"
+#include "core/LidarJointState.h"
 #include "core/PixelFormat.h"
 #include "core/Tensor.h"
 
@@ -154,7 +155,6 @@ struct ForwardCache {
     // out of the intersections, so the raster gets an empty range for them.
     // Empty unless a training step asked for it (engine_set_tile_skip_mask).
     DeviceVector<int32_t>             tile_active;
-    DeviceVector<int32_t>             lidar_pixels;
     DeviceTensor3D<float>             render_Ts;
     DeviceTensor3D<float>             render_median; // [C,H,W] median depth, empty if not requested
     DeviceTensor3D<int32_t>           last_ids;
@@ -813,6 +813,36 @@ struct EngineState {
     CalibWarpState   calib_warp;
     ColorShiftRegState color_shift_reg;
     PcaRegState        pca_reg;
+
+    // Consumed by the following optimizer step (photo FPBO/geometry Adam, or standalone LiDAR).
+    struct PendingLidarGrad {
+        bool active = false;
+        bool has_hits = false;
+        bool loss_pending = false;
+        DeviceVector<uint32_t> vis_bits;
+        DeviceVector<uint32_t> hit_bits;
+        DeviceVector<int32_t>  hit_block_counts;
+        DeviceVector<int32_t>  hit_block_scan;
+        DeviceVector<float>    hit_grads;
+        DeviceVector<float>    loss_dev;
+
+        void clear() {
+            active = false;
+            has_hits = false;
+        }
+
+        LidarOptim view(bool geometry_only = false) const {
+            if (!active) return {};
+            return {
+                true,
+                geometry_only,
+                vis_bits.data_ptr(),
+                has_hits ? hit_bits.data_ptr() : nullptr,
+                has_hits ? hit_block_scan.data_ptr() : nullptr,
+                has_hits ? hit_grads.data_ptr() : nullptr,
+            };
+        }
+    } pending_lidar;
 
     // Viewer (BVH + thumbnail cache + dataset camera arrays).
     EngineViewerState viewer;

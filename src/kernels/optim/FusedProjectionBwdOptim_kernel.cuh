@@ -23,6 +23,10 @@ namespace SlangPixelWise {
 #include "generated/set_namespace.cuh"
 #include "generated/pixel_wise.cuh"
 }
+namespace SlangLidarShape {
+#include "generated/set_namespace.cuh"
+#include "generated/lidar_shape.cuh"
+}
 
 #include <cooperative_groups.h>
 #include "core/AabbQuant.cuh"
@@ -152,6 +156,10 @@ struct _NonShQ {
 };
 
 
+__device__ __forceinline__ bool lidar_bit(const uint32_t* __restrict__ bits, uint32_t gid) {
+    return bits != nullptr && ((bits[gid >> 5] >> (gid & 31u)) & 1u) != 0;
+}
+
 template<
     typename SplatPrimitive,
     CameraModelType camera_model,
@@ -214,6 +222,7 @@ __global__ void fused_projection_bwd_optimizer_3dgs_kernel
     // packed bytes against per-block float4 bounds.
     NonShQuantState non_sh,
     SplatVisitState visit, ProjectiveDepthOptim depth,
+    LidarOptim lidar,
     // float *__restrict__ v_viewmats // [C, 4, 4] optional
     // optimizer params
     const float* __restrict__ radii,
@@ -393,6 +402,23 @@ __global__ void fused_projection_bwd_optimizer_3dgs_kernel
         (dc_reg_weight + sh_reg_weight) *
             fminf(splat_world.features_dc + make_float3(0.5f / 0.28209479177387814f), 0.0f);
 
+    const bool lidar_bias = inside && lidar.shape_bias && lidar_bit(lidar.vis_bits, gid);
+    float3 lg_mean = make_float3(0.0f);
+    if (inside && lidar_bit(lidar.hit_bits, gid)) {
+        const uint32_t blk = gid >> 8;
+        const uint32_t lane = gid & 255u;
+        const uint32_t word_idx = blk * 8u + (lane >> 5);
+        int32_t prior = blk == 0u ? 0 : (int32_t)lidar.hit_block_scan[blk - 1u];
+        for (uint32_t w = blk * 8u; w < word_idx; ++w)
+            prior += __popc(lidar.hit_bits[w]);
+        prior += __popc(lidar.hit_bits[word_idx] & ((1u << (lane & 31u)) - 1u));
+        const float* g = lidar.hit_grads + (int64_t)prior * 11;
+        lg_mean = make_float3(g[0], g[1], g[2]);
+        v_splat_world.quat += make_float4(g[3], g[4], g[5], g[6]);
+        v_splat_world.scale += make_float3(g[7], g[8], g[9]);
+        v_splat_world.opacity += g[10];
+    }
+
     // optimizer for mean/quat/scale
 
     static constexpr float eps = 1e-15f;
@@ -443,6 +469,8 @@ __global__ void fused_projection_bwd_optimizer_3dgs_kernel
         g1_scale = beta1 * g1_scale + (1.f - beta1) * v_splat_world.scale;
         g2_scale = beta2 * g2_scale + (1.f - beta2) * v_splat_world.scale*v_splat_world.scale;
         float3 new_scale = splat_world.scale - lr_scales * inv_bias_correction1 * g1_scale / (sqrtf(g2_scale * inv_bias_correction2) + eps);
+        if (lidar_bias)
+            new_scale -= lr_scales * SlangLidarShape::lidar_scale_bias(splat_world.scale);
         // 2DGS: z stays at or below the disc, so a collapsed disc reads as dead.
         if (surfel) new_scale.z = fminf(new_scale.z, fmaxf(new_scale.x, new_scale.y));
         splats_world.scales(gid) = new_scale;
@@ -515,6 +543,8 @@ __global__ void fused_projection_bwd_optimizer_3dgs_kernel
         g1_opac = beta1 * g1_opac + (1.f - beta1) * v_splat_world.opacity;
         g2_opac = beta2 * g2_opac + (1.f - beta2) * v_splat_world.opacity*v_splat_world.opacity;
         float new_opac = splat_world.opacity - lr_opacs * inv_bias_correction1 * g1_opac / (sqrtf(g2_opac * inv_bias_correction2) + eps);
+        if (lidar_bias)
+            new_opac -= lr_opacs * SlangLidarShape::lidar_opacity_bias();
         splats_world.opacities(gid) = new_opac;
         if constexpr (NON_SH_QUANT) {
             if (non_sh.enabled) {
@@ -540,6 +570,8 @@ __global__ void fused_projection_bwd_optimizer_3dgs_kernel
         float s_max = fmaxf(fmaxf(splat_world.scale.x, splat_world.scale.y), splat_world.scale.z);
         densify_score[gid] = expf(s_max) * sqrtf(dot(v_splat_world.mean, v_splat_world.mean));
     }
+    if (inside)
+        v_splat_world.mean += lg_mean;
 
     // update means (scale agnostic)
     if (inside) {
@@ -1048,6 +1080,7 @@ void fused_projection_bwd_optimizer_3dgs_kernel_wrapper(
     // packed bytes against per-block float4 bounds.
     NonShQuantState non_sh,
     SplatVisitState visit, ProjectiveDepthOptim depth,
+    LidarOptim lidar,
     // float *__restrict__ v_viewmats // [C, 4, 4] optional
     // optimizer params
     const float* __restrict__ radii,
@@ -1101,7 +1134,7 @@ void fused_projection_bwd_optimizer_3dgs_kernel_wrapper(
         v_splats_world, v_splats_screen,
         g1_splats_world, g2_splats_world, sh_packed, sh_quant_bounds,
         sh_value_packed, sh_value_bounds,
-        non_sh, visit, depth,
+        non_sh, visit, depth, lidar,
         radii, densify_score,
         lr_means, lr_quats, lr_scales, lr_opacs, lr_features_dc, lr_features_sh,
         max_gauss_ratio,

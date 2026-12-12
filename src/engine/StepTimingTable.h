@@ -191,8 +191,12 @@
   X("quantile.qt_hist_pass",                         Scope,       Scope) \
   X("quantile.qt_select_pass",                       Scope,       Scope) \
   X("lidar_loss.lidar_loss",                         Loss,        Fixed) \
+  X("lidar_project.lidar_project_mask",              Render,      Splats) \
+  X("lidar_project.lidar_project_fwd",               Render,      Splats) \
+  X("lidar_project.lidar_mark_hits",                 Backward,    Splats) \
+  X("lidar_project.lidar_count_hit_blocks",          Backward,    Splats) \
+  X("lidar_project.lidar_proj_bwd_compact",          Backward,    Splats) \
   X("lidar_raster.lidar_raster_fwd",                 Render,      SplatsPixels) \
-  X("lidar_raster.lidar_raster_track",               Render,      SplatsPixels) \
   X("lidar_raster.lidar_raster_bwd",                 Backward,    SplatsPixels) \
   X("rasterize_bwd.rasterize_bwd_2d",                Backward,    SplatsPixels) \
   X("rasterize_bwd_nodepth.rasterize_bwd_2d_nodepth", Backward,   SplatsPixels) \

@@ -661,6 +661,7 @@ void engine_fused_proj_bwd_optim_step(int step, const OptimConfig& cfg) {
             sh_packed_opt, sh_bounds_opt,
             sh_value_packed_opt, sh_value_bounds_opt,
             non_sh, visit, projective_depth_state(cfg),
+            engine().pending_lidar.view(false),
             engine().optim.radii,
             densify_score,
             cfg.lr_means, cfg.lr_quats, cfg.lr_scales,
@@ -693,14 +694,15 @@ void engine_fused_proj_bwd_optim_step(int step, const OptimConfig& cfg) {
             "engine_fused_proj_bwd_optim_step: unsupported primitive: " +
             engine().primitive);
     }
+    engine().pending_lidar.clear();
 }
 
 
 void engine_optim_step(int step, const OptimConfig& cfg) {
-    _engine_optim_step(step, cfg, nullptr);
+    _engine_optim_step(step, cfg);
 }
 
-void _engine_optim_step(int step, const OptimConfig& cfg, int32_t* lidar_rows) {
+void _engine_optim_step(int step, const OptimConfig& cfg) {
     StepTimingScope timing(StepPart::Optimizer, StepScale::Splats);
     if (engine().optim.use_fused_proj_bwd_optim && !cfg.lidar_update) {
         engine_fused_proj_bwd_optim_step(step, cfg);
@@ -790,14 +792,10 @@ void _engine_optim_step(int step, const OptimConfig& cfg, int32_t* lidar_rows) {
     visit.skip_unrendered_reg = cfg.reg_rendered_only;
 
     LidarOptim lidar{};
-    lidar.shape_bias = cfg.lidar_update;
-    if (lidar_rows) {
-        lidar.antialiased = engine().primitive == "mip";
-        lidar.rows = lidar_rows;
-        lidar.screen = engine().fwd.v_splats_s[0].data_ptr();
-        lidar.viewmat = reinterpret_cast<const float*>(engine().camera.viewmats.data_ptr());
-        lidar.intrinsics = engine().camera.intrins.data_ptr();
-        lidar.size = LidarTrainingView::size;
+    if (engine().pending_lidar.active) {
+        lidar = engine().pending_lidar.view(cfg.lidar_update);
+    } else {
+        lidar.shape_bias = cfg.lidar_update;
     }
     fused_optim_3dgs_geometry(
         N,
@@ -824,6 +822,7 @@ void _engine_optim_step(int step, const OptimConfig& cfg, int32_t* lidar_rows) {
         step + 1, per_splat_steps,
         grad_scale, zero_grad, engine().pca_reg.v_opacities, lidar
     );
+    engine().pending_lidar.clear();
     if (cfg.lidar_update) return;
 
     // DC color update path. When non-SH quant is on the geometry kernel

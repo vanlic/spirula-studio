@@ -226,6 +226,11 @@ float engine_train_lidar_view(const LidarTrainingView& view, float weight,
                               int step, const std::string& primitive, bool packed,
                               const EngineStepConfig& cfg);
 
+float engine_accumulate_lidar_view(const LidarTrainingView& view, float weight,
+                                   int step, const std::string& primitive, bool packed,
+                                   const EngineStepConfig& cfg);
+void engine_clear_pending_lidar();
+
 // --- Bilagrid (RGB / depth / normal) ---
 // Allocates and identity-initializes a bilagrid per camera. Must be called
 // after set_camera_params. RGB applies to the rendered prediction; depth and

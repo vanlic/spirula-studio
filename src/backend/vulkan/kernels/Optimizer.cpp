@@ -436,6 +436,7 @@ struct OptimGeoParams {
     uint64_t nq_means_bounds, nq_quats_bounds, nq_scales_bounds,
         nq_opacities_bounds, nq_dc_bounds;
     uint64_t depth_states, depth_information, depth_centers, depth_cameras, depth_angular_bound;
+    uint64_t lidar_vis_bits, lidar_hit_bits, lidar_hit_block_scan, lidar_hit_grads;
     float depth_lr, depth_angular_lr;
     uint32_t has_depth, depth_photo, depth_relative, depth_has_bound;
     float lr_means, lr_quats, lr_scales, lr_opacs, lr_features_dc;
@@ -448,10 +449,9 @@ struct OptimGeoParams {
     uint32_t has_steps, has_densify_score, numel, wgs_per_row, has_visit,
         skip_unrendered_reg;
     uint32_t has_auxiliary_opacities;
-    uint32_t surfel, lidar_shape_bias, update_dc, lidar_size;
-    uint64_t lidar_rows, lidar_screen, lidar_viewmat, lidar_intrinsics;
+    uint32_t surfel, lidar_shape_bias, update_dc, lidar_has_vis_bits, lidar_has_hits, _pad0;
 };
-static_assert(sizeof(OptimGeoParams) == 52 * 8 + 36 * 4,
+static_assert(sizeof(OptimGeoParams) == 52 * 8 + 38 * 4,
               "params layout must match the slang struct");
 
 int64_t tv_numel(const TorchTensorView& tv) {
@@ -625,12 +625,14 @@ void fused_optim_3dgs_geometry(
     p.auxiliary_opacities = vkk::or_fallback(auxiliary_opacities.data_ptr());
     p.has_auxiliary_opacities = auxiliary_opacities.data_ptr() ? 1u : 0u;
     p.surfel = surfel ? 1u : 0u;
-    p.lidar_shape_bias = lidar.shape_bias && radii.data_ptr() ? 1u : 0u;
-    p.lidar_size = lidar.size;
-    p.lidar_rows = vkk::or_fallback(lidar.rows);
-    p.lidar_screen = vkk::or_fallback(lidar.screen);
-    p.lidar_viewmat = vkk::or_fallback(lidar.viewmat);
-    p.lidar_intrinsics = vkk::or_fallback(lidar.intrinsics);
+    p.lidar_shape_bias = (lidar.shape_bias && (lidar.vis_bits != nullptr || radii.data_ptr() != nullptr)) ? 1u : 0u;
+    p.lidar_vis_bits = vkk::or_fallback(lidar.vis_bits);
+    p.lidar_hit_bits = vkk::or_fallback(lidar.hit_bits);
+    p.lidar_hit_block_scan = vkk::or_fallback(lidar.hit_block_scan);
+    p.lidar_hit_grads = vkk::or_fallback(lidar.hit_grads);
+    p.lidar_has_vis_bits = lidar.vis_bits != nullptr ? 1u : 0u;
+    p.lidar_has_hits = (lidar.hit_bits != nullptr && lidar.hit_block_scan != nullptr &&
+                        lidar.hit_grads != nullptr) ? 1u : 0u;
     p.means = (uint64_t)means.data_ptr();
     p.v_means = vkk::or_fallback(v_means.data_ptr());
     p.g1_means = vkk::or_fallback(g1_means.data_ptr());
@@ -720,10 +722,12 @@ void fused_optim_3dgs_geometry(
     p.eps_tr = color_trust.eps_tr;
     p.numel = checked_u32_numel(num_splats, "fused_optim_3dgs_geometry");
 
-    const bool geometry_only = lidar.shape_bias && !p.update_dc && !p.has_depth &&
-        !p.has_densify_score && !p.max_screen_size_penalty && !p.scale_regularization_weight &&
+    const bool lidar_joint = lidar.shape_bias || lidar.vis_bits != nullptr || lidar.hit_bits != nullptr;
+    const bool geometry_only = lidar.geometry_only || (lidar.shape_bias && !v_means.data_ptr() &&
+        !gq.means_packed && !p.update_dc && !p.has_depth && !p.has_densify_score &&
+        !p.max_screen_size_penalty && !p.scale_regularization_weight &&
         !p.mcmc_opacity_reg_weight && !p.mcmc_scale_reg_weight && !p.erank_reg_weight &&
-        !p.erank_reg_weight_s3 && !p.quat_norm_reg_weight;
+        !p.erank_reg_weight_s3 && !p.quat_norm_reg_weight);
     backend::vk::SpecList spec{
         use_scale_agnostic_mean ? 1u : 0u,
         zero_grad ? 1u : 0u,
@@ -732,7 +736,7 @@ void fused_optim_3dgs_geometry(
         // Colour trust only reaches the features_dc update, which only runs
         // under non-SH quant.
         (non_sh.enabled && color_trust.enabled) ? 1u : 0u,
-        lidar.rows ? (lidar.antialiased ? 2u : 1u) : 0u,
+        lidar_joint ? 1u : 0u,
         geometry_only ? 1u : 0u,
     };
     vkk::Fold f = vkk::fold_1d(num_splats, 256);

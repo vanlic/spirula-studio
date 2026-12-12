@@ -24,9 +24,8 @@ struct OptimConfig;
 struct PcaRegConfig;
 
 void _engine_backward_from_device_render_grad(TorchTensorView v_rgb, TorchTensorView v_depth,
-                                              TorchTensorView v_Ts, bool lidar_update = false,
-                                              int32_t* lidar_rows = nullptr);
-void _engine_optim_step(int step, const OptimConfig& cfg, int32_t* lidar_rows);
+                                              TorchTensorView v_Ts, bool lidar_update = false);
+void _engine_optim_step(int step, const OptimConfig& cfg);
 OptimConfig _engine_resolve_managed_optimizer(const OptimConfig& cfg);
 
 // The local-PCA regularizer's gradient, between the backward and the optim

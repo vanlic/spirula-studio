@@ -17,6 +17,7 @@
 #include "shaders/harmonics.slang"
 #include "shaders/per_splat_losses.slang"
 #include "shaders/pixel_wise.slang"
+#include "shaders/lidar_shape.slang"
 #undef CudaDeviceExport
 #include "sh_quant.slang"
 #include "sh_vjp.slang"
@@ -40,6 +41,8 @@ const int kLevel = 0;
 const int kNonShQuant = 0;
 [SpecializationConstant]
 const int kVwMask = 0;
+[SpecializationConstant]
+const int kLidarJoint = 0;
 
 static const float kFpboEps = 1e-15f;
 static const float kFpboBeta1 = 0.9f;
@@ -110,6 +113,10 @@ struct FpboParams {
     float4* depth_centers;
     int* depth_cameras;
     float* depth_angular_bound;
+    uint* lidar_vis_bits;
+    uint* lidar_hit_bits;
+    int* lidar_hit_block_scan;
+    float* lidar_hit_grads;
     float depth_lr, depth_angular_lr;
     uint has_depth, depth_photo, depth_relative, depth_has_bound;
     float lr_means;
@@ -144,6 +151,8 @@ struct FpboParams {
     uint32_t skip_unrendered_reg;
     uint32_t sb_base; // float3 coefficient of the first lobe in a row
     uint32_t surfel;  // per_splat_losses_bwd's
+    uint32_t lidar_shape_bias;
+    uint32_t lidar_has_hits;
 };
 
 [ForceInline]
@@ -319,6 +328,28 @@ void fpbo(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
             (p.dc_reg_weight + p.sh_reg_weight) * min(s.dc + float3(0.5f / kSh0), float3(0.0f));
     }
 
+    bool lidar_bias = false;
+    float3 lg_mean = float3(0.0f);
+    if (kLidarJoint != 0 && inside) {
+        lidar_bias = p.lidar_shape_bias != 0u &&
+                     (((p.lidar_vis_bits[gid >> 5] >> (gid & 31u)) & 1u) != 0u);
+        if (p.lidar_has_hits != 0u &&
+            (((p.lidar_hit_bits[gid >> 5] >> (gid & 31u)) & 1u) != 0u)) {
+            uint blk = gid >> 8;
+            uint lane = gid & 255u;
+            uint word_idx = blk * 8u + (lane >> 5);
+            int prior = blk == 0u ? 0 : p.lidar_hit_block_scan[blk - 1u];
+            for (uint w = blk * 8u; w < word_idx; ++w)
+                prior += int(countbits(p.lidar_hit_bits[w]));
+            prior += int(countbits(p.lidar_hit_bits[word_idx] & ((1u << (lane & 31u)) - 1u)));
+            float* hg = elem_at(p.lidar_hit_grads, gindex_t(prior) * 11);
+            lg_mean = float3(hg[0], hg[1], hg[2]);
+            g.v_quat += float4(hg[3], hg[4], hg[5], hg[6]);
+            g.v_scale += float3(hg[7], hg[8], hg[9]);
+            g.v_opacity += hg[10];
+        }
+    }
+
     // ---- optimizer ----
     float step = 0.0f;
     if (inside)
@@ -361,6 +392,8 @@ void fpbo(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
         float3 new_scale =
             s.scale - p.lr_scales * ibc1 * g1v /
                           (oq_sqrt3(g2v * ibc2) + float3(kFpboEps));
+        if (kLidarJoint != 0 && lidar_bias)
+            new_scale -= p.lr_scales * lidar_scale_bias(s.scale);
         // 2DGS: z stays at or below the disc, so a collapsed disc reads as dead.
         if (p.surfel != 0) new_scale.z = min(new_scale.z, max(new_scale.x, new_scale.y));
         p.scales[3 * gid] = new_scale.x;
@@ -433,6 +466,8 @@ void fpbo(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
         float new_opac = s.in_opacity -
                          p.lr_opacs * ibc1 * g1[0] /
                              (sqrt(max(g2[0] * ibc2, 0.0f)) + kFpboEps);
+        if (kLidarJoint != 0 && lidar_bias)
+            new_opac -= p.lr_opacs * lidar_opacity_bias();
         p.opacities[gid] = new_opac;
         if (kNonShQuant != 0) {
             nq_g1_opac[0] = g1[0];
@@ -450,6 +485,8 @@ void fpbo(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
         p.densify_score[gid] =
             exp(s_max) * sqrt(dot(g.v_mean, g.v_mean));
     }
+    if (kLidarJoint != 0 && inside)
+        g.v_mean += lg_mean;
 
     // update means (optionally scale-agnostic)
     if (inside) {

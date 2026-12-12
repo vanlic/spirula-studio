@@ -2007,8 +2007,21 @@ std::map<std::string, float> TrainerSession::train_step(int step) {
     EngineStepConfig sc = build_step_config(cfg, st, step);
     std::optional<float> lidar_loss;
     LidarTrainingView view;
-    if (lidar && lidar->sample(step, ds.center, view))
-        lidar_loss = engine_train_lidar_view(view, cfg.lidar_weight, step, cfg.primitive, cfg.packed, sc);
+    const bool fuse_lidar = !cfg.lidar_only && !spirula::env_on("NO_LIDAR_FUSION") &&
+        !spirula::env_on("NO_LIDAR_SPARSE") && !cfg.use_scale_agnostic_mean &&
+        (cfg.primitive == "3dgs" || cfg.primitive == "mip");
+    struct ClearPendingLidar {
+        bool armed = false;
+        ~ClearPendingLidar() { if (armed) engine_clear_pending_lidar(); }
+    } clear_lidar;
+    if (lidar && lidar->sample(step, ds.center, view)) {
+        if (fuse_lidar) {
+            lidar_loss = engine_accumulate_lidar_view(view, cfg.lidar_weight, step, cfg.primitive, cfg.packed, sc);
+            clear_lidar.armed = true;
+        } else {
+            lidar_loss = engine_train_lidar_view(view, cfg.lidar_weight, step, cfg.primitive, cfg.packed, sc);
+        }
+    }
     std::map<std::string, float> losses;
     if (!cfg.lidar_only)
         losses = engine_train_step_managed(step, cfg.num_iterations, cfg.primitive, sh_degree_to_use,

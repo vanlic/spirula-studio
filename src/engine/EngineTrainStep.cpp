@@ -10,7 +10,10 @@
 #include "core/Env.h"
 #include "engine/EngineCommon.h"
 #include "engine/EngineState.h"
+#include "backend/api/TileIntersect.h"
 #include "kernels/loss/LidarLoss.cuh"
+#include "kernels/raster/LidarRaster.cuh"
+#include "shaders/lidar_raster_params.h"
 #include "shaders/screen_layout.h"
 
 #include <cstdio>
@@ -119,51 +122,263 @@ void _engine_arm_step_forward(const EngineStepConfig& cfg,
     engine().background.match_luma_pending = cfg.background.match_luminance;
 }
 
-static void set_lidar_tiles(const LidarTrainingView& view, const std::string& primitive) {
-    auto& mask = engine().fwd.tile_active;
-    mask = DeviceVector<int32_t>();
-    if (spirula::env_on("NO_TILE_SKIP")) return;
+struct LidarPreparedTiles {
+    std::array<uint32_t, 32> active_rows{};
+    std::vector<int32_t> packed;  // [tile_active(1024) | pixels(n_pixels)]
+    int n_pixels = 0;
+};
+
+static LidarPreparedTiles prepare_lidar_tiles(const LidarTrainingView& view) {
     constexpr int size = LidarTrainingView::size;
-    const int level = engine_bin_macro_log2();
-    const bool sparse = level == kMacroLog2Min && (primitive == "3dgs" || primitive == "mip")
-                     && !spirula::env_on("NO_LIDAR_SPARSE");
-    const int width = bin_tile_x(level), height = bin_tile_y(level);
-    const int cols = (size + width - 1) / width;
-    const size_t tiles = cols * ((size + height - 1) / height);
-    std::vector<int32_t> active(tiles, 0);
-    std::vector<uint8_t> seen(sparse ? size * size : 0);
-    constexpr int pixel_limit = size * size / 8;
-    if (sparse) active.reserve(tiles + std::min<size_t>(pixel_limit + 1, 4 * view.samples.size()));
-    // Include all four pixel centers read by lidar_point_loss, including across tile edges.
+    static_assert(size == 256 && TILE_SIZE_X == 8 && TILE_SIZE_Y == 8);
+    static thread_local std::vector<uint32_t> seen(size * size, 0);
+    static thread_local uint32_t stamp = 1;
+    if (++stamp == 0) {
+        std::fill(seen.begin(), seen.end(), 0);
+        stamp = 1;
+    }
+
+    LidarPreparedTiles out;
+    int tile_counts[1024] = {};
+    int tile_active[1024] = {};
+    std::vector<int32_t> raw_pixels;
+    raw_pixels.reserve(std::min<size_t>(size * size, 4 * view.samples.size()));
+
     for (const auto& sample : view.samples) {
-        if (!std::isfinite(sample.u) || !std::isfinite(sample.v)) return;
+        if (!std::isfinite(sample.u) || !std::isfinite(sample.v)) continue;
         const int x = (int)std::clamp(sample.u - 0.5f, 0.0f, float(size - 1));
         const int y = (int)std::clamp(sample.v - 0.5f, 0.0f, float(size - 1));
         for (int row = y; row <= std::min(y + 1, size - 1); ++row) {
             for (int col = x; col <= std::min(x + 1, size - 1); ++col) {
-                active[(row / height) * cols + col / width] = 1;
-                const int pixel = row * size + col;
-                if (sparse && !seen[pixel] && active.size() <= tiles + pixel_limit) {
-                    seen[pixel] = 1;
-                    active.push_back(pixel);
-                }
+                const int pix = row * size + col;
+                if (seen[pix] == stamp) continue;
+                seen[pix] = stamp;
+                const int tile = (row >> 3) * 32 + (col >> 3);
+                out.active_rows[row >> 3] |= (1u << (col >> 3));
+                tile_active[tile] = 1;
+                tile_counts[tile]++;
+                raw_pixels.push_back(pix);
             }
         }
     }
-    if (active.size() > tiles + pixel_limit) active.resize(tiles);
-    if (active.size() == tiles && std::find(active.begin(), active.end(), 0) == active.end()) return;
-    mask.resize(PoolSlot::IsectTileActive, active.size());
-    backend::memcpy_sync(mask.data_ptr(), active.data(), active.size() * sizeof(int32_t),
+
+    out.n_pixels = (int)raw_pixels.size();
+    out.packed.resize(1024 + raw_pixels.size());
+    std::copy(tile_active, tile_active + 1024, out.packed.begin());
+    int bucket_pos[1024];
+    int cur = 1024;
+    for (int t = 0; t < 1024; ++t) {
+        bucket_pos[t] = cur;
+        cur += tile_counts[t];
+    }
+    for (int pix : raw_pixels) {
+        const int tile = ((pix >> 8) >> 3) * 32 + ((pix & 255) >> 3);
+        out.packed[bucket_pos[tile]++] = pix;
+    }
+    return out;
+}
+
+static float cpu_empty_lidar_loss(const LidarTrainingView& view, float weight) {
+    if (view.frame_points == 0) return 0.0f;
+    const float frame_weight = weight / float(view.frame_points);
+    double total = 0.0;
+    for (const auto& s : view.samples) {
+        if (!std::isfinite(s.z)) continue;
+        const float w = frame_weight / (1.0f - 0.4f * s.z + 0.1f * s.z * s.z);
+        total += 0.1 * double(w) * std::log1p(10.0 * std::fabs(double(s.z)));
+    }
+    return float(total);
+}
+
+static float run_lidar_sparse_pass(const LidarTrainingView& view, float weight,
+                                   const std::string& primitive, bool sync_loss) {
+    auto& e = engine();
+    static AsyncReadout<float> loss_readout(1);
+    auto drain_prev = [&]() {
+        if (e.pending_lidar.loss_pending) {
+            (void)loss_readout.read_previous();
+            e.pending_lidar.loss_pending = false;
+        }
+    };
+    e.pending_lidar.clear();
+    if (e.cur_num_splats == 0 || view.samples.empty() || view.frame_points == 0) {
+        drain_prev();
+        return cpu_empty_lidar_loss(view, weight);
+    }
+    LidarPreparedTiles prep = prepare_lidar_tiles(view);
+    if (prep.n_pixels == 0) {
+        drain_prev();
+        return cpu_empty_lidar_loss(view, weight);
+    }
+    if (spirula::env_on("NO_TILE_SKIP")) {
+        prep.active_rows.fill(0xffffffffu);
+        std::fill(prep.packed.begin(), prep.packed.begin() + 1024, 1);
+    }
+
+    DeviceVector<int32_t> tile_buf;
+    tile_buf.resize(PoolSlot::IsectTileActive, (int64_t)prep.packed.size());
+    backend::memcpy_sync(tile_buf.data_ptr(), prep.packed.data(),
+                         prep.packed.size() * sizeof(int32_t),
                          backend::MemcpyKind::HostToDevice);
-    // IsectTileActive survives both raster passes. Upload the pixel list with its mask.
-    if (active.size() > tiles)
-        engine().fwd.lidar_pixels = DeviceVector<int32_t>(TorchTensorView{
-            (uint64_t)(mask.data_ptr() + tiles), 4, {int64_t(active.size() - tiles)}});
+
+    constexpr int size = LidarTrainingView::size;
+    constexpr float focal = LidarTrainingView::focal;
+    const bool antialiased = (primitive == "mip");
+    std::array<float, 12> vm{};
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 4; ++c)
+            vm[size_t(r * 4 + c)] = view.viewmat[r][c];
+
+    DeviceVector<int32_t> gaussian_ids;
+    DeviceTensor2D<uint2> aabb;
+    DeviceVector<float> depths, screen;
+    int32_t nnz = lidar_project_forward(
+        e.cur_num_splats, antialiased,
+        e.world.means, e.world.quats, e.world.scales, e.world.opacities,
+        vm, focal, size, prep.active_rows,
+        e.pending_lidar.vis_bits, gaussian_ids, aabb, depths, screen);
+    e.pending_lidar.active = true;
+    e.pending_lidar.has_hits = false;
+    if (nnz == 0) {
+        drain_prev();
+        return cpu_empty_lidar_loss(view, weight);
+    }
+
+    int macro_log2 = kMacroLog2Min;
+    ProjEllipseView ellipse{screen.data_ptr(), LIDAR_SCR_STRIDE, LIDAR_SCR_XY,
+                            LIDAR_SCR_CONIC, LIDAR_SCR_OPAC, 0.0f};
+    auto [isect_ids, flatten_ids, tile_offsets] = do_intersect_tile_generic(
+        aabb, DeviceTensorFloatND(depths), ellipse,
+        1, TorchTensorView{0, 0, {}}, size, size,
+        nullptr, tile_buf.data_ptr(), macro_log2);
+    if (flatten_ids.size() == 0 || macro_log2 != kMacroLog2Min) {
+        drain_prev();
+        return cpu_empty_lidar_loss(view, weight);
+    }
+
+    DeviceVector<float> depth, transmittance;
+    DeviceVector<int32_t> last;
+    depth.resize(PoolSlot::Renders, size * size);
+    transmittance.resize(PoolSlot::RenderTs, size * size);
+    last.resize(PoolSlot::RenderLastIds, size * size);
+
+    LidarRasterParams rp{};
+    rp.pixels = tile_buf.data_ptr() + 1024;
+    rp.offsets = tile_offsets.data_ptr();
+    rp.ids = flatten_ids.data_ptr();
+    rp.screen = screen.data_ptr();
+    rp.depth = depth.data_ptr();
+    rp.transmittance = transmittance.data_ptr();
+    rp.last = last.data_ptr();
+    rp.intersections = int(flatten_ids.size());
+    rp.count = prep.n_pixels;
+    lidar_raster_forward(rp);
+
+    static_assert(sizeof(LidarTrainingView::Sample) == 3 * sizeof(float));
+    DeviceVector<float> samples;
+    samples.resize(PoolSlot::LidarSamples, 3 * view.samples.size());
+    backend::memcpy_sync(samples.data_ptr(), view.samples.data(),
+                         samples.size() * sizeof(float),
+                         backend::MemcpyKind::HostToDevice);
+
+    DeviceVector<float> grad_depth, grad_T;
+    grad_depth.resize(PoolSlot::EngVDepth, size * size);
+    grad_T.resize(PoolSlot::EngVTs, size * size);
+    e.pending_lidar.loss_dev.resize(PoolSlot::LidarLoss, 1);
+
+    const float* prev = nullptr;
+    if (!sync_loss && e.pending_lidar.loss_pending)
+        prev = loss_readout.read_previous();
+
+    lidar_loss_forward_backward(
+        samples.data_ptr(), uint32_t(view.samples.size()), size, focal,
+        weight / float(view.frame_points), depth.data_ptr(), transmittance.data_ptr(),
+        grad_depth.data_ptr(), grad_T.data_ptr(), e.pending_lidar.loss_dev.data_ptr());
+    loss_readout.issue(e.pending_lidar.loss_dev.data_ptr());
+    e.pending_lidar.loss_pending = true;
+
+    DeviceVector<float> grad_screen;
+    DeviceVector<int32_t> hit_flags;
+    grad_screen.resize(PoolSlot::LidarGradScreen, int64_t(nnz) * LIDAR_SCR_STRIDE);
+    hit_flags.resize(PoolSlot::LidarHitFlags, nnz);
+    backend::memset_async(grad_screen.data_ptr(), 0,
+                          size_t(grad_screen.size()) * sizeof(float),
+                          backend::kDefaultStream);
+    backend::memset_async(hit_flags.data_ptr(), 0,
+                          size_t(hit_flags.size()) * sizeof(int32_t),
+                          backend::kDefaultStream);
+
+    rp.grad_depth = grad_depth.data_ptr();
+    rp.grad_T = grad_T.data_ptr();
+    rp.grad_screen = grad_screen.data_ptr();
+    rp.hit_flags = hit_flags.data_ptr();
+    lidar_raster_backward(rp);
+
+    lidar_project_backward_compact(
+        e.cur_num_splats, nnz, antialiased,
+        e.world.means, e.world.quats, e.world.scales, e.world.opacities,
+        vm, focal, size, gaussian_ids, grad_screen, hit_flags,
+        e.pending_lidar.hit_bits, e.pending_lidar.hit_block_counts,
+        e.pending_lidar.hit_block_scan, e.pending_lidar.hit_grads);
+    e.pending_lidar.has_hits = true;
+
+    if (sync_loss || prev == nullptr)
+        return *loss_readout.read_previous();
+    return *prev;
+}
+
+float engine_accumulate_lidar_view(const LidarTrainingView& view, float weight,
+                                   int step, const std::string& primitive, bool packed,
+                                   const EngineStepConfig& cfg) {
+    (void)step;
+    (void)packed;
+    (void)cfg;
+    if (primitive != "3dgs" && primitive != "mip")
+        throw std::runtime_error("engine_accumulate_lidar_view requires 3dgs or mip primitive");
+    return run_lidar_sparse_pass(view, weight, primitive, /*sync_loss=*/false);
+}
+
+void engine_clear_pending_lidar() {
+    engine().pending_lidar.clear();
 }
 
 float engine_train_lidar_view(const LidarTrainingView& view, float weight,
                               int step, const std::string& primitive, bool packed,
                               const EngineStepConfig& cfg) {
+    auto& e = engine();
+    e.optim.use_fused_proj_bwd_optim =
+        _engine_resolve_managed_optimizer(cfg.optim).use_fused_proj_bwd_optim;
+
+    OptimConfig optim;
+    optim.lidar_update = true;
+    optim.sh_optim_bits = cfg.optim.sh_optim_bits;
+    optim.sh_value_bits = cfg.optim.sh_value_bits;
+    optim.non_sh_optim_bits = cfg.optim.non_sh_optim_bits;
+    optim.use_per_splat_bias_correction = cfg.optim.use_per_splat_bias_correction;
+    optim.lr_means = cfg.optim.lr_means;
+    optim.lr_quats = cfg.optim.lr_quats;
+    optim.lr_scales = cfg.optim.lr_scales;
+    optim.lr_opacities = cfg.optim.lr_opacities;
+
+    if ((primitive == "3dgs" || primitive == "mip") && !spirula::env_on("NO_LIDAR_SPARSE")) {
+        struct ClearPending {
+            ~ClearPending() { engine().pending_lidar.clear(); }
+        } clear_pending;
+        const float loss = run_lidar_sparse_pass(view, weight, primitive, /*sync_loss=*/false);
+        _engine_optim_step(step, optim);
+        return loss;
+    }
+
+    // Legacy dense fallback for non-3dgs/mip primitives or SS_NO_LIDAR_SPARSE=1.
+    // Shield max_weight.value so LiDAR never mutates photo pruning state.
+    struct ShieldMaxWeight {
+        DeviceVector<float>& slot;
+        DeviceVector<float> saved;
+        explicit ShieldMaxWeight(DeviceVector<float>& s) : slot(s), saved(std::move(s)) { s = {}; }
+        ~ShieldMaxWeight() { slot = std::move(saved); }
+    } shield_mw(e.max_weight.value);
+
+    e.pending_lidar.clear();
     constexpr int size = LidarTrainingView::size;
     constexpr float focal = LidarTrainingView::focal;
     constexpr float half = size * 0.5f;
@@ -173,9 +388,6 @@ float engine_train_lidar_view(const LidarTrainingView& view, float weight,
                       {(uint64_t)view.viewmat.data(), 4, {1, 4, 4}},
                       {(uint64_t)intr, 4, {1, 4}},
                       {(uint64_t)distortion, 4, {1, kCameraDistortionParams}});
-    auto& e = engine();
-    e.optim.use_fused_proj_bwd_optim =
-        _engine_resolve_managed_optimizer(cfg.optim).use_fused_proj_bwd_optim;
     e.fwd.accum_weight = DeviceVector<float>();
     e.fwd.accum_mode = DensifyAccumMode::None;
     e.fwd.score_pending = false;
@@ -186,12 +398,9 @@ float engine_train_lidar_view(const LidarTrainingView& view, float weight,
     e.fwd.image_fmt_pending = PixelFormat::F32;
     static_assert(sizeof(LidarTrainingView::Sample) == 3 * sizeof(float));
     DeviceVector<float> samples;
-    samples.resize_dynamic(VramCategory::Other, "eng.lidar_samples", 3 * view.samples.size());
-    backend::memcpy_async(samples.data_ptr(), view.samples.data(), samples.size() * sizeof(float),
-                          backend::MemcpyKind::HostToDevice, backend::kDefaultStream);
-    struct ClearLidarPixels {
-        ~ClearLidarPixels() { engine().fwd.lidar_pixels = {}; }
-    } clear_pixels;
+    samples.resize(PoolSlot::LidarSamples, 3 * view.samples.size());
+    backend::memcpy_sync(samples.data_ptr(), view.samples.data(), samples.size() * sizeof(float),
+                         backend::MemcpyKind::HostToDevice);
     {
         struct RestoreRenderOptions {
             EngineState& state;
@@ -203,9 +412,7 @@ float engine_train_lidar_view(const LidarTrainingView& view, float weight,
             }
         } restore{e, e.background.enabled, e.bin_tile_request};
         e.background.enabled = false;
-        // Sparse returns need only the micro tiles touched by bilinear sampling.
-        if (!e.bin_tile_request) e.bin_tile_request = bin_tile_x(kMacroLog2Min);
-        set_lidar_tiles(view, primitive);
+        e.fwd.tile_active = DeviceVector<int32_t>();
         forward_3dgs(primitive, 0, packed, false, 0);
     }
     const auto& depth = std::get<1>(e.fwd.renders);
@@ -217,35 +424,19 @@ float engine_train_lidar_view(const LidarTrainingView& view, float weight,
     auto v_rgb = _pool_tv(PoolSlot::EngVRgb, 1, size, size, 3);
     auto v_depth = _pool_tv(PoolSlot::EngVDepth, 1, size, size, 1);
     auto v_T = _pool_tv(PoolSlot::EngVTs, 1, size, size, 1);
-    DeviceVector<float> loss;
-    loss.resize_dynamic(VramCategory::Other, "eng.lidar_loss", 1);
-    if (!e.fwd.lidar_pixels.size())
-        backend::memset_async((void*)std::get<0>(v_rgb), 0, 3 * size * size * sizeof(float),
-                              backend::kDefaultStream);
+    e.pending_lidar.loss_dev.resize(PoolSlot::LidarLoss, 1);
+    backend::memset_async((void*)std::get<0>(v_rgb), 0, 3 * size * size * sizeof(float),
+                          backend::kDefaultStream);
+    static AsyncReadout<float> legacy_readout(1);
+    const float* prev = e.pending_lidar.loss_pending ? legacy_readout.read_previous() : nullptr;
     lidar_loss_forward_backward(samples.data_ptr(), uint32_t(view.samples.size()), size, focal,
         weight / float(view.frame_points), depth.data_ptr(), e.fwd.render_Ts.data_ptr(),
-        (float*)std::get<0>(v_depth), (float*)std::get<0>(v_T), loss.data_ptr());
-    static AsyncReadout<float> loss_readout(1);
-    loss_readout.issue(loss.data_ptr());
-    DeviceVector<int32_t> rows;
-    if (e.fwd.lidar_pixels.size() && !e.optim.zero_grad_in_optim &&
-        !spirula::env_on("NO_LIDAR_FUSION")) {
-        rows.resize_dynamic(VramCategory::Other, "eng.lidar_rows", e.cur_num_splats);
-        backend::memset_async(rows.data_ptr(), 0, rows.size() * sizeof(int32_t), backend::kDefaultStream);
-    }
-    _engine_backward_from_device_render_grad(v_rgb, v_depth, v_T, true, rows.data_ptr());
-    OptimConfig optim;
-    optim.lidar_update = true;
-    optim.sh_optim_bits = cfg.optim.sh_optim_bits;
-    optim.sh_value_bits = cfg.optim.sh_value_bits;
-    optim.non_sh_optim_bits = cfg.optim.non_sh_optim_bits;
-    optim.use_per_splat_bias_correction = cfg.optim.use_per_splat_bias_correction;
-    optim.lr_means = cfg.optim.lr_means;
-    optim.lr_quats = cfg.optim.lr_quats;
-    optim.lr_scales = cfg.optim.lr_scales;
-    optim.lr_opacities = cfg.optim.lr_opacities;
-    _engine_optim_step(step, optim, rows.data_ptr());
-    return *loss_readout.read_previous();
+        (float*)std::get<0>(v_depth), (float*)std::get<0>(v_T), e.pending_lidar.loss_dev.data_ptr());
+    legacy_readout.issue(e.pending_lidar.loss_dev.data_ptr());
+    e.pending_lidar.loss_pending = true;
+    _engine_backward_from_device_render_grad(v_rgb, v_depth, v_T, true);
+    _engine_optim_step(step, optim);
+    return prev ? *prev : *legacy_readout.read_previous();
 }
 
 void _engine_step_image_stages(TorchTensorView cam_indices) {

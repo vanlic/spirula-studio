@@ -10,12 +10,11 @@
 // Barriers only exist in the kNonShQuant reduces, which every thread
 // reaches (`inside` masks work, never control flow around a reduce).
 #include "shaders/projective_depth.slang"
+#include "int64_compat.slang"
 #define CudaDeviceExport ForceInline
 #include "shaders/lidar_shape.slang"
 #include "shaders/per_splat_losses.slang"
 #include "shaders/pixel_wise.slang"
-#include "shaders/primitive_3dgs.slang"
-#include "screen.slang"
 #undef CudaDeviceExport
 #include "optim_quant.slang"
 #include "screen_size_hinge.slang"
@@ -32,7 +31,7 @@ const int kGqMask = 0;
 [SpecializationConstant]
 const int kColorTrust = 0;
 [SpecializationConstant]
-const int kLidarProjection = 0;
+const int kLidarJoint = 0;
 [SpecializationConstant]
 const int kGeometryOnly = 0;
 
@@ -97,6 +96,10 @@ struct OptimGeoParams {
     float4* depth_centers;
     int* depth_cameras;
     float* depth_angular_bound;
+    uint* lidar_vis_bits;
+    uint* lidar_hit_bits;
+    int* lidar_hit_block_scan;
+    float* lidar_hit_grads;
     float depth_lr, depth_angular_lr;
     uint has_depth, depth_photo, depth_relative, depth_has_bound;
     float lr_means;
@@ -128,11 +131,9 @@ struct OptimGeoParams {
     uint32_t surfel;  // per_splat_losses_bwd's
     uint32_t lidar_shape_bias;
     uint32_t update_dc;
-    uint32_t lidar_size;
-    int* lidar_rows;
-    float* lidar_screen;
-    float* lidar_viewmat;
-    float4* lidar_intrinsics;
+    uint32_t lidar_has_vis_bits;
+    uint32_t lidar_has_hits;
+    uint32_t _pad0;
 };
 
 // Data gradient for a PRIMS-wide attribute: decode from the 16-bit
@@ -202,7 +203,31 @@ void fused_optim_3dgs_geometry(uint3 wg: SV_GroupID,
                                        p.quats[4 * gid + 2],
                                        p.quats[4 * gid + 3]));
         float opac = p.opacities[gid];
-        const bool bias_shape = p.lidar_shape_bias != 0 && p.radii[gid] > 0.0f;
+        bool bias_shape = false;
+        float3 lg_mean = 0, lg_scale = 0;
+        float4 lg_quat = 0;
+        float lg_opac = 0;
+        if (kLidarJoint != 0) {
+            bool lidar_vis = p.lidar_has_vis_bits != 0
+                ? (((p.lidar_vis_bits[gid >> 5] >> (gid & 31u)) & 1u) != 0u)
+                : (p.radii[gid] > 0.0f);
+            bias_shape = p.lidar_shape_bias != 0 && lidar_vis;
+            if (p.lidar_has_hits != 0 &&
+                (((p.lidar_hit_bits[gid >> 5] >> (gid & 31u)) & 1u) != 0u)) {
+                uint blk = gid >> 8;
+                uint lane = gid & 255u;
+                uint word_idx = blk * 8u + (lane >> 5);
+                int prior = blk == 0u ? 0 : p.lidar_hit_block_scan[blk - 1u];
+                for (uint w = blk * 8u; w < word_idx; ++w)
+                    prior += int(countbits(p.lidar_hit_bits[w]));
+                prior += int(countbits(p.lidar_hit_bits[word_idx] & ((1u << (lane & 31u)) - 1u)));
+                float* hg = elem_at(p.lidar_hit_grads, gindex_t(prior) * 11);
+                lg_mean = float3(hg[0], hg[1], hg[2]);
+                lg_quat = float4(hg[3], hg[4], hg[5], hg[6]);
+                lg_scale = float3(hg[7], hg[8], hg[9]);
+                lg_opac = hg[10];
+            }
+        }
 
         float3 v_scale = 0;
         float v_opac = 0;
@@ -218,34 +243,10 @@ void fused_optim_3dgs_geometry(uint3 wg: SV_GroupID,
         }
 
         float gd_scale[3], gd_quat[4], gd_opac[1];
-        float3 lidar_mean = 0;
-        if (kLidarProjection != 0) {
-            float3 ds = 0;
-            float4 dq = 0;
-            float dop = 0;
-            int row = p.lidar_rows[gid];
-            if (row != 0) {
-                float* v = scr2_row(p.lidar_screen, row - 1);
-                float* m = p.lidar_viewmat;
-                float3x3 R = float3x3(m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]);
-                float4 intr = p.lidar_intrinsics[0];
-                float3x3 dR = float3x3(0.0f);
-                float3 dt = 0;
-                float dist[1] = {0.0f};
-                float3 xyz = float3(p.means[3*gid], p.means[3*gid+1], p.means[3*gid+2]);
-                float4 q = float4(p.quats[4*gid], p.quats[4*gid+1], p.quats[4*gid+2], p.quats[4*gid+3]);
-                projection_3dgs_persp_none_vjp(kLidarProjection == 2, xyz, q, scale, opac,
-                    R, float3(m[3], m[7], m[11]), intr.x, intr.y, intr.z, intr.w, dist,
-                    p.lidar_size, p.lidar_size, scr2_xy(v), scr2_depth(v), scr2_conic(v),
-                    scr2_opac(v), lidar_mean, dq, ds, dop, dR, dt);
-                lidar_mean = select(isfinite(lidar_mean), lidar_mean, float3(0));
-                dq = select(isfinite(dq), dq, float4(0));
-                ds = select(isfinite(ds), ds, float3(0));
-                dop = isfinite(dop) ? dop : 0.0f;
-            }
-            gd_scale[0] = ds.x; gd_scale[1] = ds.y; gd_scale[2] = ds.z;
-            gd_quat[0] = dq.x; gd_quat[1] = dq.y; gd_quat[2] = dq.z; gd_quat[3] = dq.w;
-            gd_opac[0] = dop;
+        if (kGeometryOnly != 0) {
+            gd_scale[0] = lg_scale.x; gd_scale[1] = lg_scale.y; gd_scale[2] = lg_scale.z;
+            gd_quat[0] = lg_quat.x; gd_quat[1] = lg_quat.y; gd_quat[2] = lg_quat.z; gd_quat[3] = lg_quat.w;
+            gd_opac[0] = lg_opac;
         } else {
             _geo_grad_read<3>((kGqMask & 4) != 0, p.gq_scales_packed,
                               p.gq_scales_bounds, p.v_scales, block_id, gid, gd_scale);
@@ -263,14 +264,20 @@ void fused_optim_3dgs_geometry(uint3 wg: SV_GroupID,
             v_quat = float4(0.0f);
             v_opac = 0.0f;
         }
-        v_scale += p.grad_scale * float3(gd_scale[0], gd_scale[1],
-                                         gd_scale[2]);
-        v_quat += p.grad_scale * float4(gd_quat[0], gd_quat[1], gd_quat[2],
-                                        gd_quat[3]);
-        v_opac += p.grad_scale * gd_opac[0];
-        if (p.has_auxiliary_opacities != 0)
-            v_opac += p.grad_scale * p.auxiliary_opacities[gid];
-        if (kZeroGrad != 0) {
+        if (kGeometryOnly != 0) {
+            v_scale += lg_scale;
+            v_quat += lg_quat;
+            v_opac += lg_opac;
+        } else {
+            v_scale += p.grad_scale * float3(gd_scale[0], gd_scale[1],
+                                             gd_scale[2]) + lg_scale;
+            v_quat += p.grad_scale * float4(gd_quat[0], gd_quat[1], gd_quat[2],
+                                            gd_quat[3]) + lg_quat;
+            v_opac += p.grad_scale * gd_opac[0] + lg_opac;
+            if (p.has_auxiliary_opacities != 0)
+                v_opac += p.grad_scale * p.auxiliary_opacities[gid];
+        }
+        if (kGeometryOnly == 0 && kZeroGrad != 0) {
             if ((kGqMask & 4) == 0) {
                 p.v_scales[3 * gid] = 0.0f;
                 p.v_scales[3 * gid + 1] = 0.0f;
@@ -394,41 +401,44 @@ void fused_optim_3dgs_geometry(uint3 wg: SV_GroupID,
         {
             float3 mean = float3(p.means[3 * gid], p.means[3 * gid + 1],
                                  p.means[3 * gid + 2]);
-            float3 v_mean = lidar_mean;
-            if (kLidarProjection == 0) {
-                float gd_mean[3];
-                _geo_grad_read<3>((kGqMask & 1) != 0, p.gq_means_packed,
-                                  p.gq_means_bounds, p.v_means, block_id, gid, gd_mean);
-                v_mean = float3(gd_mean[0], gd_mean[1], gd_mean[2]);
-            }
-            v_mean *= p.grad_scale;
-            if (kZeroGrad != 0 && (kGqMask & 1) == 0) {
-                p.v_means[3 * gid] = 0.0f;
-                p.v_means[3 * gid + 1] = 0.0f;
-                p.v_means[3 * gid + 2] = 0.0f;
-            }
+            float3 v_mean = 0;
             float4 projective_state = float4(0);
             float3 projective_anchor = float3(0), projective_camera = float3(0);
             float projective_gradient = 0;
-            float3 data_scale_gradient = p.grad_scale*float3(gd_scale[0],gd_scale[1],gd_scale[2]);
-            bool projective_active = kGeometryOnly == 0 && p.has_depth != 0 && p.radii[gid] > 0
-                && dot(v_mean,v_mean)+dot(data_scale_gradient,data_scale_gradient) > 0;
-            if (projective_active) {
-                projective_state = p.depth_states[gid];
-                projective_active = projective_state.x > 0;
-                if (projective_active) {
-                    projective_anchor = p.depth_centers[max(int(projective_state.x),1)-1].xyz;
-                    projective_camera = p.depth_centers[p.depth_cameras[0]].xyz;
-                    projective_gradient = projective_depth_gradient(projective_anchor,projective_camera,
-                        mean,v_mean,data_scale_gradient,p.depth_photo != 0);
+            bool projective_active = false;
+            if (kGeometryOnly != 0) {
+                v_mean = lg_mean;
+            } else {
+                float gd_mean[3];
+                _geo_grad_read<3>((kGqMask & 1) != 0, p.gq_means_packed,
+                                  p.gq_means_bounds, p.v_means, block_id, gid, gd_mean);
+                v_mean = p.grad_scale * float3(gd_mean[0], gd_mean[1], gd_mean[2]);
+                if (kZeroGrad != 0 && (kGqMask & 1) == 0) {
+                    p.v_means[3 * gid] = 0.0f;
+                    p.v_means[3 * gid + 1] = 0.0f;
+                    p.v_means[3 * gid + 2] = 0.0f;
                 }
-            }
-            // densification score: ||dL/dmean_world|| * max post-exp world
-            // scale (pre-update log scales).
-            if (kGeometryOnly == 0 && p.has_densify_score != 0) {
-                float s_max = max(max(scale.x, scale.y), scale.z);
-                p.densify_score[gid] =
-                    exp(s_max) * sqrt(dot(v_mean, v_mean));
+                float3 data_scale_gradient = p.grad_scale*float3(gd_scale[0],gd_scale[1],gd_scale[2]);
+                projective_active = p.has_depth != 0 && p.radii[gid] > 0
+                    && dot(v_mean,v_mean)+dot(data_scale_gradient,data_scale_gradient) > 0;
+                if (projective_active) {
+                    projective_state = p.depth_states[gid];
+                    projective_active = projective_state.x > 0;
+                    if (projective_active) {
+                        projective_anchor = p.depth_centers[max(int(projective_state.x),1)-1].xyz;
+                        projective_camera = p.depth_centers[p.depth_cameras[0]].xyz;
+                        projective_gradient = projective_depth_gradient(projective_anchor,projective_camera,
+                            mean,v_mean,data_scale_gradient,p.depth_photo != 0);
+                    }
+                }
+                // densification score: ||dL/dmean_world|| * max post-exp world
+                // scale (pre-update log scales).
+                if (p.has_densify_score != 0) {
+                    float s_max = max(max(scale.x, scale.y), scale.z);
+                    p.densify_score[gid] =
+                        exp(s_max) * sqrt(dot(v_mean, v_mean));
+                }
+                if (kLidarJoint != 0) v_mean += lg_mean;
             }
             float g1[3], g2[3];
             oq_state_read<3>(kNonShQuant != 0, p.nq_means_packed,

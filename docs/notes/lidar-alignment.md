@@ -513,3 +513,29 @@ colours on insv frames line up (AC unit, pipe, brick courses).
 - A colourless scan cannot render useful views (intensity is not what a photo
   sees), so it needs photographs or `keep`.
 - The COLMAP engine of the dataset screen does not run the step.
+
+## LiDAR depth supervision runtime (sparse projection + joint optimizer fusion)
+
+For `3dgs` and `mip` training, LiDAR supervision takes a dedicated sparse path
+(`run_lidar_sparse_pass` in `src/engine/EngineTrainStep.cpp`) instead of full
+camera projection + a separate 7M-splat Adam pass:
+
+1. **`lidar_project_forward`** (`src/kernels/raster/LidarRaster.cu`,
+   `src/backend/vulkan/shaders/lidar_project.slang`): culls behind-camera and
+   low-opacity splats early, runs a conservative frustum + 32x32 8px tile
+   `active_rows` bitmask test across 256-splat blocks, records 1-bit `vis_bits`,
+   and compacts only active-tile splats into 8-float `LidarScreen` rows without
+   reading SH/DC colors.
+2. **Sparse ray rasterization & loss**: `lidar_raster_forward`,
+   `lidar_loss_forward_backward`, and `lidar_raster_backward` evaluate only the
+   unique bilinear-sampled pixels (grouped by 8x8 tile) with async loss readout
+   (`AsyncReadout<float>`) and never touch `max_weight.value`.
+3. **Compact backward & single-pass optimizer fusion**:
+   `lidar_project_backward_compact` emits `hit_bits`, inclusive block prefix sums
+   (`hit_block_scan`), and 11-float world gradients (`hit_grads`) for hit splats
+   only. When training photos + LiDAR jointly (`TrainerSession::train_step`),
+   `engine_accumulate_lidar_view` stages those compact buffers in
+   `EngineState::PendingLidarGrad`, and the photo step's single optimizer pass
+   (`FPBO` or `FusedGeometryOptim`) adds the LiDAR world gradients and
+   shape/opacity bias in place (`SS_NO_LIDAR_SPARSE=1` and
+   `SS_NO_LIDAR_FUSION=1` disable each stage independently for testing/fallback).

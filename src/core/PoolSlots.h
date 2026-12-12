@@ -144,6 +144,17 @@ enum class SaveClass : uint8_t {
   X(EngRegionPattern               , "eng.region.pattern",                Other    , Never) \
   X(EngVisitCamSum                 , "eng.visit.cam_sum",                 Other    , Never) \
   X(EngVisitCamCnt                 , "eng.visit.cam_cnt",                 Other    , Never) \
+  /* ---- LiDAR supervision ---- */ \
+  X(LidarVisBits                   , "eng.lidar.vis_bits",                Other    , Never) \
+  X(LidarHitBits                   , "eng.lidar.hit_bits",                Other    , Never) \
+  X(LidarHitBlockCounts            , "eng.lidar.hit_block_counts",        Other    , Never) \
+  X(LidarHitBlockScan              , "eng.lidar.hit_block_scan",          Other    , Never) \
+  X(LidarHitGrads                  , "eng.lidar.hit_grads",               Other    , Never) \
+  X(LidarHitFlags                  , "eng.lidar.hit_flags",               Other    , Never) \
+  X(LidarScreen                    , "eng.lidar.screen",                  SplatXImg, Never) \
+  X(LidarGradScreen                , "eng.lidar.grad_screen",             SplatXImg, Never) \
+  X(LidarSamples                   , "eng.lidar.samples",                 Other    , Never) \
+  X(LidarLoss                      , "eng.lidar.loss",                    Other    , Never) \
   /* ---- sub-batch scratch ---- */ \
   X(EngSubbatchAccumWeightSum      , "eng.subbatch.accum_weight_sum",     Splat    , Never) \
   /* ---- gradients ---- */ \

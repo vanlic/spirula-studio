@@ -5,7 +5,6 @@
 #include "engine/EngineCommon.h"
 #include "engine/EngineInternal.h"
 #include "engine/EngineState.h"
-#include "engine/EngineLidarRaster.h"
 
 #include "core/Env.h"
 
@@ -513,8 +512,6 @@ void forward_3dgs(
     // One shot: whoever wants tiles skipped sets the map immediately before
     // the forward, so a later preview or viewer render cannot inherit it.
     engine().fwd.tile_active = DeviceVector<int32_t>();
-    if (engine().fwd.macro_log2 != kMacroLog2Min || !flatten_ids.size())
-        engine().fwd.lidar_pixels = {};
 
     SplatScoreRender score;
     if (output_score) {
@@ -536,15 +533,7 @@ void forward_3dgs(
     DeviceTensor3D<int32_t> last_ids;
     DeviceTensor3D<float> render_median;
 
-    const bool sparse_lidar = engine().fwd.lidar_pixels.size() != 0;
-    if (sparse_lidar) {
-        constexpr int size = LidarTrainingView::size;
-        static_assert(size == 256 && TILE_SIZE_X == 8 && TILE_SIZE_Y == 8);
-        std::get<1>(renders).resize_dynamic(slot_category(PoolSlot::Renders),
-            std::string(slot_name(PoolSlot::Renders)) + ".depth", 1, size, size);
-        render_Ts.resize(PoolSlot::RenderTs, 1, size, size);
-        last_ids.resize(PoolSlot::RenderLastIds, 1, size, size);
-    } else if (primitive == "3dgs") {
+    if (primitive == "3dgs") {
         auto [r, rTs, lids, dist, med] = rasterize_to_pixels_3dgs_fwd(
             engine().cur_num_splats,
             in_splats, engine().fwd.splats_s, engine().fwd.gaussian_ids,
@@ -585,20 +574,6 @@ void forward_3dgs(
     engine().fwd.render_Ts = render_Ts;
     engine().fwd.render_median = render_median;
     engine().fwd.last_ids = last_ids;
-
-    if (sparse_lidar) {
-        auto p = lidar_raster_params(engine().fwd);
-        // Pruning observes even unsampled pixels of the retained tiles.
-        if (engine().max_weight.value.data_ptr()) {
-            p.count = LidarTrainingView::size * LidarTrainingView::size;
-            p.max_weight = reinterpret_cast<uint32_t*>(engine().max_weight.value.data_ptr());
-            p.weight_scale = engine().max_weight.step_scale;
-            p.gaussian_ids = engine().fwd.gaussian_ids.data_ptr();
-            p.packed = packed;
-        }
-        lidar_raster_forward(p);
-        return;
-    }
 
     timing.reset();
 

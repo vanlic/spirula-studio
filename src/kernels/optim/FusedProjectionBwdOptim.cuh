@@ -12,6 +12,7 @@
 #include "primitives/Primitive3DGUT.cuh"
 
 #include "core/ColorBasis.h"
+#include "core/LidarJointState.h"
 #include "core/NonShQuantState.h"
 #include "core/SplatVisitState.h"
 
@@ -44,6 +45,7 @@ void fused_projection_bwd_optimizer_3dgs(
     const std::optional<TorchTensorView> sh_value_bounds,
     NonShQuantState non_sh,
     SplatVisitState visit, ProjectiveDepthOptim depth,
+    LidarOptim lidar,
     DeviceVector<float> radii,
     DeviceVector<float> densify_score,
     const float lr_means,
@@ -97,6 +99,7 @@ void fused_projection_bwd_optimizer_mip(
     const std::optional<TorchTensorView> sh_value_bounds,
     NonShQuantState non_sh,
     SplatVisitState visit, ProjectiveDepthOptim depth,
+    LidarOptim lidar,
     DeviceVector<float> radii,
     DeviceVector<float> densify_score,
     const float lr_means,
@@ -150,6 +153,7 @@ void fused_projection_bwd_optimizer_3dgut(
     const std::optional<TorchTensorView> sh_value_bounds,
     NonShQuantState non_sh,
     SplatVisitState visit, ProjectiveDepthOptim depth,
+    LidarOptim lidar,
     DeviceVector<float> radii,
     DeviceVector<float> densify_score,
     const float lr_means,

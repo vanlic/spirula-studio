@@ -154,11 +154,8 @@ void check(bool fused, bool quantized, LidarSnapshot* snapshot = nullptr, int ti
         }
         auto& output = snapshot->loss_and_moments;
         output.push_back(engine_train_lidar_view(lidar, 0.25f, 0, packed ? "3dgs" : "mip", packed, cfg));
-        require(!engine().fwd.lidar_pixels.size(), "LiDAR pixels leaked to next render");
+        require(!engine().pending_lidar.active, "LiDAR pending state leaked");
         require(engine().bin_tile_request == tile, "LiDAR changed the photo tile setting");
-        require(bin_tile_x(engine().fwd.macro_log2) == (tile ? tile : 8),
-                "Unexpected LiDAR tile size");
-        snapshot->intersections = engine().isect_last_count;
         const auto copy = [&](const auto& values) {
             const size_t bytes = values.size() * sizeof(*values.data_ptr());
             const size_t offset = output.size();
@@ -174,7 +171,12 @@ void check(bool fused, bool quantized, LidarSnapshot* snapshot = nullptr, int ti
         copy(engine().optim.g2_quats);
         copy(engine().optim.g2_scales);
         copy(engine().optim.g2_opacities);
-        if (track) copy(engine().max_weight.value);
+        if (track) {
+            std::vector<float> mw_host(count);
+            backend::memcpy_sync(mw_host.data(), engine().max_weight.value.data_ptr(),
+                                 mw_host.size() * sizeof(float), backend::MemcpyKind::DeviceToHost);
+            for (float v : mw_host) require(v == 0.0f, "LiDAR mutated max_weight.value");
+        }
         return;
     }
     lidar_step(0);
@@ -190,6 +192,26 @@ void check(bool fused, bool quantized, LidarSnapshot* snapshot = nullptr, int ti
     photo_step(1);
     check_steps(4, fused, quantized);
     require(color != color_state(fused, quantized), "Photo update did not modify color state");
+
+    // Joint photo + LiDAR fusion: accumulate -> photo_step merges into one Adam step.
+    auto& mw = engine().max_weight;
+    mw.value.resize(PoolSlot::EngMaxWeight, count);
+    mw.value.zero();
+    mw.step_scale = 1.0f;
+    const float acc_loss = engine_accumulate_lidar_view(lidar, 0.25f, 2, "3dgs", true, cfg);
+    require(std::isfinite(acc_loss) && acc_loss > 0, "Invalid accumulated LiDAR loss");
+    require(engine().pending_lidar.active, "Accumulate did not stage pending LiDAR");
+    {
+        std::vector<float> mw_host(count);
+        backend::memcpy_sync(mw_host.data(), mw.value.data_ptr(),
+                             mw_host.size() * sizeof(float), backend::MemcpyKind::DeviceToHost);
+        for (float v : mw_host) require(v == 0.0f, "Accumulate LiDAR mutated max_weight.value");
+    }
+    const auto color_before = color_state(fused, quantized);
+    photo_step(2);
+    check_steps(5, fused, quantized);
+    require(!engine().pending_lidar.active, "Photo step did not consume/clear pending LiDAR");
+    require(color_before != color_state(fused, quantized), "Joint photo step skipped color");
 }
 
 void compare(const std::vector<float>& actual, const std::vector<float>& reference) {
@@ -229,6 +251,11 @@ int bench() {
                       view(scales.data(), {n, 3}), view(opacity.data(), {n, 1}),
                       view(dc.data(), {n, 3}), view(nullptr, {n, 0, 3}), 0);
     }
+    // Allocate max_weight.value to mirror training steps 1..27,500.
+    engine().max_weight.value.resize(PoolSlot::EngMaxWeight, n);
+    engine().max_weight.value.zero();
+    engine().max_weight.step_scale = 1.0f;
+
     // Zero learning rates keep the same projected geometry for every timed pass.
     EngineStepConfig cfg{};
     cfg.optim.use_fused_proj_bwd_optim = true;
@@ -236,23 +263,31 @@ int bench() {
     cfg.optim.quantization_level = 1;
     cfg.optim.sh_value_bits = cfg.optim.non_sh_optim_bits = cfg.optim.image_bits = 16;
     cfg.optim.sh_optim_bits = 8;
-    std::vector<double> ms[2];
+    std::vector<double> ms[3];
     using Clock = std::chrono::steady_clock;
     for (int round = 0; round < 12; ++round) {
-        for (int i = 0; i < 2; ++i) {
-            const int fused = i ^ (round & 1);
-            flag("SS_NO_LIDAR_FUSION", !fused);
+        for (int mode = 0; mode < 3; ++mode) {
+            const int m = (mode + round) % 3;
+            flag("SS_NO_LIDAR_SPARSE", m == 0);
             backend::device_synchronize();
             const auto start = Clock::now();
-            for (int j = 0; j < 10; ++j)
-                engine_train_lidar_view(lidar, 0.25f, 1, "3dgs", true, cfg);
+            for (int j = 0; j < 10; ++j) {
+                if (m == 2) {
+                    engine_accumulate_lidar_view(lidar, 0.25f, 1, "3dgs", true, cfg);
+                    engine_clear_pending_lidar();
+                } else {
+                    engine_train_lidar_view(lidar, 0.25f, 1, "3dgs", true, cfg);
+                }
+            }
             backend::device_synchronize();
-            if (round) ms[fused].push_back(
+            if (round) ms[m].push_back(
                 std::chrono::duration<double, std::milli>(Clock::now() - start).count() / 10);
         }
     }
+    flag("SS_NO_LIDAR_SPARSE", false);
     for (auto& times : ms) std::sort(times.begin(), times.end());
-    std::printf("LiDAR 7M median ms: separate %.3f, fused %.3f\n", ms[0][5], ms[1][5]);
+    std::printf("LiDAR 7M median ms: legacy_dense %.3f, sparse_standalone %.3f, accumulate_only %.3f\n",
+                ms[0][5], ms[1][5], ms[2][5]);
     engine_reset();
     return 0;
 }
@@ -295,9 +330,7 @@ int main(int argc, char** argv) {
             if (!track) {
                 LidarSnapshot dense;
                 flag("SS_NO_TILE_SKIP", true);
-                check(false, false, &dense, 16, false, packed);
-                require(sparse.intersections > 0 && sparse.intersections < dense.intersections,
-                        "LiDAR mask did not cull intersections");
+                check(false, false, &dense, 8, false, packed);
                 compare(values, dense.loss_and_moments);
             }
             if (dump || cross) {

@@ -4,7 +4,6 @@
 #include "engine/EngineCommon.h"
 #include "engine/EngineInternal.h"
 #include "engine/EngineState.h"
-#include "engine/EngineLidarRaster.h"
 
 #include "kernels/bilagrid/BilagridBindings.h"
 #include "kernels/projection/ProjectionBwd.cuh"
@@ -130,7 +129,7 @@ static void _alloc_grad_buffers(bool lidar_update = false) {
 
 // Callers must allocate matching gradient buffers before entering the backward pass.
 static void _engine_raster_proj_backward(
-    bool lidar_update, int32_t* lidar_rows,
+    bool lidar_update,
     TorchTensorView v_render_rgb,
     TorchTensorView v_render_depth,
     TorchTensorView v_render_Ts_tv,
@@ -179,7 +178,7 @@ static void _engine_raster_proj_backward(
     // fused or quantized, empty for 3dgs/mip (screen-only raster) and mean/quat/
     // scale alone for 3dgut or quantized fp32_geometry.
     const bool grad_q = engine().grad.quantize_grad;
-    const bool fused = lidar_update ? lidar_rows != nullptr : engine().optim.use_fused_proj_bwd_optim;
+    const bool fused = !lidar_update && engine().optim.use_fused_proj_bwd_optim;
     std::vector<DeviceTensorFloatND> v_splats_w;
     if (!fused && !grad_q) {
         DeviceTensorFloatND v_fnd_opac;
@@ -215,22 +214,7 @@ static void _engine_raster_proj_backward(
 
     std::vector<DeviceTensorFloatND> v_splats_w_out, v_splats_s_out;
 
-    if (lidar_update && engine().fwd.lidar_pixels.size()) {
-        auto& f = engine().fwd;
-        pool_begin_phase(PoolPhase::RasterBwd, pool_arena_span_like(f.splats_s));
-        v_splats_s_out = PackedTensorArray<SCR2_STRIDE>::zeros_pool(
-            f.splats_s, PoolSlot::RasterBwdVScreen);
-        v_splats_w_out = v_splats_w;
-        auto p = lidar_raster_params(f);
-        p.grad_screen = v_splats_s_out[0].data_ptr();
-        p.grad_depth = std::get<1>(v_render_outputs).data_ptr();
-        p.grad_T = v_render_Ts.data_ptr();
-        p.rows = lidar_rows;
-        p.fused = lidar_rows != nullptr;
-        p.gaussian_ids = f.gaussian_ids.data_ptr();
-        p.packed = p.gaussian_ids != nullptr;
-        lidar_raster_backward(p);
-    } else if (engine().primitive == "3dgs" || engine().primitive == "mip") {
+    if (engine().primitive == "3dgs" || engine().primitive == "mip") {
         auto [vw, vs, accum_weight] = rasterize_to_pixels_3dgs_bwd(
             engine().cur_num_splats,
             engine().fwd.splats_w,
@@ -454,11 +438,10 @@ void engine_backward_from_render_grad(
 }
 
 void _engine_backward_from_device_render_grad(TorchTensorView v_rgb, TorchTensorView v_depth,
-                                              TorchTensorView v_Ts, bool lidar_update,
-                                              int32_t* lidar_rows) {
+                                              TorchTensorView v_Ts, bool lidar_update) {
     engine().grad.quantize_grad = false;
-    if (!lidar_rows) _alloc_grad_buffers(lidar_update);
-    _engine_raster_proj_backward(lidar_update, lidar_rows, v_rgb, v_depth, v_Ts, {}, DensifyAccumMode::None);
+    _alloc_grad_buffers(lidar_update);
+    _engine_raster_proj_backward(lidar_update, v_rgb, v_depth, v_Ts, {}, DensifyAccumMode::None);
 }
 
 
@@ -928,7 +911,7 @@ static std::map<std::string, float> _engine_loss(
     if (compute_loss_map && _tv_valid(loss_map_buf)) {
         accum_weight_map = DeviceTensor3D<float>(loss_map_buf);
     }
-    _engine_raster_proj_backward(false, nullptr,
+    _engine_raster_proj_backward(false,
         pixel_grads.v_render_rgb,
         pixel_grads.v_render_depth,
         pixel_grads.v_render_Ts,
