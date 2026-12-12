@@ -9,9 +9,9 @@ namespace cg = cooperative_groups;
 #ifndef PATCHED
 __device__ inline void warp_reduce_and_atomicAdd(int addr, float val, float *basePtr) {
     const unsigned mask = __activemask();
-    // const unsigned mask = ~0u;
     const int W = 8;
     int lane = threadIdx.x & (W - 1);
+    const unsigned active = mask >> ((threadIdx.x & 31) - lane);
 
     int leader_idx = lane;
     float val_total = 0.0f;
@@ -19,7 +19,7 @@ __device__ inline void warp_reduce_and_atomicAdd(int addr, float val, float *bas
     for (int k = 0; k < W; ++k) {
         int addr_k = __shfl_sync(mask, addr, k, W);
         float val_k = __shfl_sync(mask, val, k, W);
-        if (addr_k == addr) {
+        if ((active & (1u << k)) && addr_k == addr) {
             if (k < lane)
                 leader_idx = k;
             val_total += val_k;
@@ -65,45 +65,33 @@ __global__ void bilagrid_uniform_sample_backward_v2_kernel(
 ) {
     if constexpr (kF >= 0) rgb.f = (PixelFormat)kF;
 #ifdef PATCHED
-    // potentially higher cache hit rate
-  #if 0
-    int wi = blockIdx.x * blockDim.x + threadIdx.x;
-    int hi = blockIdx.y * blockDim.y + threadIdx.y;
-    int idx = blockIdx.z * blockDim.z + threadIdx.z;
-  #else
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int wi = idx % w; idx /= w;
     int hi = idx % h; idx /= h;
-  #endif
-#else
-    // potentially lower atomic add conflicts
-    int wi = threadIdx.x * ((w+blockDim.x-1) / blockDim.x) + blockIdx.x;
-    int hi = threadIdx.y * ((h+blockDim.y-1) / blockDim.y) + blockIdx.y;
-    int idx = blockIdx.z * blockDim.z + threadIdx.z;
-#endif
-
-#ifdef PATCHED
-    bool inside = (wi < w && hi < h && idx < (N*m));
-    // if (!inside) return;
+    if (idx >= N * m) return;
     int mi = idx % m;
     int ni = idx / m;
 #else
-    bool inside = (wi < w && hi < h && idx < N);
-    // if (!inside) return;
+    int wi = threadIdx.x * ((w+blockDim.x-1) / blockDim.x) + blockIdx.x;
+    int hi = threadIdx.y * ((h+blockDim.y-1) / blockDim.y) + blockIdx.y;
+    int idx = blockIdx.z * blockDim.z + threadIdx.z;
+    if (wi >= w || hi >= h || idx >= N) return;
     int ni = idx;
     // Reads use g_id (camera grid slot); writes use ni (per-batch grad buffer).
     int g_id = (grid_indices != nullptr) ? grid_indices[ni] : ni;
 #endif
 
-    // load RGB colors
-#ifdef PATCHED
-    int g_off = (((ni*m + mi)*h + hi)*w + wi) * 3;
-#else
-    int g_off = ((ni*h + hi)*w + wi) * 3;
-#endif
-    float sr = inside ? rgb[g_off+0] : 0.5f,
-        sg = inside ? rgb[g_off+1] : 0.5f,
-        sb = inside ? rgb[g_off+2] : 0.5f;
+    int g_off = ((idx*h + hi)*w + wi) * 3;
+    float dr = v_output[g_off+0], dg = v_output[g_off+1], db = v_output[g_off+2];
+    dr = isfinite(dr) ? dr : 0.0f;
+    dg = isfinite(dg) ? dg : 0.0f;
+    db = isfinite(db) ? db : 0.0f;
+    if (dr == 0.0f && dg == 0.0f && db == 0.0f) {
+        if (v_rgb) v_rgb[g_off] = v_rgb[g_off+1] = v_rgb[g_off+2] = 0.0f;
+        return;
+    }
+
+    float sr = rgb[g_off+0], sg = rgb[g_off+1], sb = rgb[g_off+2];
     sr = isfinite(sr) ? sr : 0.5f;
     sg = isfinite(sg) ? sg : 0.5f;
     sb = isfinite(sb) ? sb : 0.5f;
@@ -132,33 +120,11 @@ __global__ void bilagrid_uniform_sample_backward_v2_kernel(
     // fractional parts
     float fx = x - x0, fy = y - y0, fz = z - z0;
 
-    // read rgb coeffs and upstream gradient
-    float dr = inside ? v_output[g_off+0] : 0.0f;
-    float dg = inside ? v_output[g_off+1] : 0.0f;
-    float db = inside ? v_output[g_off+2] : 0.0f;
-    dr = isfinite(dr) ? dr : 0.0f;
-    dg = isfinite(dg) ? dg : 0.0f;
-    db = isfinite(db) ? db : 0.0f;
-
-    // Both gradients are linear in the incoming one, so a zero one -- a
-    // masked pixel, mostly -- contributes nothing anywhere.
-    if (dr == 0.0f && dg == 0.0f && db == 0.0f) {
-        if (v_rgb != nullptr && inside) {
-            v_rgb[g_off+0] = 0.0f;
-            v_rgb[g_off+1] = 0.0f;
-            v_rgb[g_off+2] = 0.0f;
-        }
-        return;
-    }
-
     float vr = 0.0, vg = 0.0, vb = 0.0;
-
-    // spatial derivatives for coords
 
     float gz_grad = 0.f;
 
 #ifndef PATCHED
-    if (!inside) return;
     #pragma unroll
     for (int corner = 0; corner < 8; ++corner) {
         int xi = (corner & 1) ? x1 : x0;
@@ -196,8 +162,6 @@ __global__ void bilagrid_uniform_sample_backward_v2_kernel(
         gz_grad += dfdz * (L-1) * trilerp;
     }
 #else
-    if (!inside) return;
-    // #pragma unroll
     for (int corner = 0; corner < 8; ++corner) {
         int xi = (corner & 1) ? x1 : x0;
         int yi = (corner & 2) ? y1 : y0;
@@ -229,20 +193,13 @@ __global__ void bilagrid_uniform_sample_backward_v2_kernel(
             gz_grad += dfdz * (L-1) * v * grad_weight;
 
             float aa = f * grad_weight;
-        #ifdef PATCHED
             warp_reduce_and_atomicAdd(bidx, aa, v_bilagrid);
-        #else
-            if (aa != 0.0f)
-                atomicAdd(v_bilagrid+bidx, aa);
-        #endif
         }
     }
 #endif
 
-    // Zero gz_grad outside the [0,1] clamp range -- the clamp's vjp.
-    // (Replaces the prior z-discontinuity heuristic; same intent.)
     if (!gz_in_range) gz_grad = 0.0f;
-    if (inside) {
+    if (v_rgb) {
         v_rgb[g_off+0] = vr + kC2G_r * gz_grad;
         v_rgb[g_off+1] = vg + kC2G_g * gz_grad;
         v_rgb[g_off+2] = vb + kC2G_b * gz_grad;

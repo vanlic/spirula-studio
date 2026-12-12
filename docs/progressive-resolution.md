@@ -2,8 +2,8 @@
 
 Training can start on smaller images and step up to full resolution as the
 run goes on. Early steps then settle the coarse shape and colours more cheaply,
-and later steps spend full-resolution time on detail. It is off by default;
-existing presets and saved settings train exactly as before.
+and later steps spend full-resolution time on detail. It is off by default
+for standalone training and on for one-click Zhizhi reconstruction.
 
 ## Turning it on
 

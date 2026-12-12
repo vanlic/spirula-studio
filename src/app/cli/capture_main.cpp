@@ -32,6 +32,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <optional>
 #include <set>
 #include <stdexcept>
 
@@ -63,6 +64,7 @@ struct Options {
     int sh_degree;
     int cap_max;
     int num_iterations;
+    bool progressive_resolution = true;
     double lidar_weight;
     std::string trajectory_frame = "camera0";
     std::string frame_stencil;
@@ -71,7 +73,7 @@ struct Options {
 
 #define SS_CAPTURE_OPTIONS(X) \
     X(partition) X(partition_mask) X(gpixels) X(voxel_size) X(voronoi_parts) X(voronoi_max_images) \
-    X(sh_degree) X(cap_max) X(num_iterations) X(lidar_weight) X(trajectory_frame) \
+    X(sh_degree) X(cap_max) X(num_iterations) X(progressive_resolution) X(lidar_weight) X(trajectory_frame) \
     X(frame_stencil) X(sam3_model)
 
 std::string options_json(const Options& opt) {
@@ -86,6 +88,11 @@ std::string options_json(const Options& opt) {
 void read_option(const JsonValue& v, std::string& out, const std::string& key) {
     if (v.type != JsonValue::Type::String) throw std::runtime_error(key + " must be a string");
     out = v.str;
+}
+
+void read_option(const JsonValue& v, bool& out, const std::string& key) {
+    if (v.type != JsonValue::Type::Bool) throw std::runtime_error(key + " must be a boolean");
+    out = v.b;
 }
 
 void read_option(const JsonValue& v, double& out, const std::string& key) {
@@ -318,7 +325,7 @@ std::string prepare_capture_masks(const fs::path& root, const fs::path& dataset,
 
 void usage(const char* program) {
     std::printf("Usage: %s <capture-folder> [--config FILE] [--partition lcc|voronoi] [--output DIR]\n"
-                "       [--partition-mask auto|spirula|lcc]\n"
+                "       [--partition-mask auto|spirula|lcc] [--progressive-resolution true|false]\n"
                 "       %s --print-config\n"
                 "Reads 0/, 1/, frames.csv, extrinsics TXT and one LAZ from the capture folder.\n"
                 "Loads spirula-capture.json from the capture folder when present.\n"
@@ -404,6 +411,7 @@ int run_capture(const fs::path& root, fs::path out, const Options& opt) {
              "--lidar-scan", scan, "--lidar-poses", input.lidar_poses,
              "--lidar-weight", json_number_exact(opt.lidar_weight), "--sh-degree", std::to_string(opt.sh_degree),
              "--cap-max", std::to_string(opt.cap_max), "--num-iterations", std::to_string(opt.num_iterations),
+             "--progressive-resolution", opt.progressive_resolution ? "true" : "false",
              "--disable-viewer", "true", "--output-dir-prefix", runs_dir.u8string(), "--output-dir-name", name});
         runs.push_back((runs_dir / name).u8string());
     }
@@ -429,6 +437,7 @@ int spirula_capture_main(int argc, char** argv) try {
     }
     fs::path root, config, output;
     std::string method, mask;
+    std::optional<bool> progressive;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         auto next = [&]() -> std::string {
@@ -439,6 +448,12 @@ int spirula_capture_main(int argc, char** argv) try {
         if (arg == "--config") config = fs::u8path(next());
         else if (arg == "--partition") method = next();
         else if (arg == "--partition-mask") mask = next();
+        else if (arg == "--progressive-resolution") {
+            const std::string value = next();
+            if (value == "true" || value == "1") progressive = true;
+            else if (value == "false" || value == "0") progressive = false;
+            else throw std::runtime_error("--progressive-resolution expects true or false");
+        }
         else if (arg == "--output") output = fs::absolute(fs::u8path(next())).lexically_normal();
         else if (!arg.empty() && arg[0] != '-' && root.empty()) root = fs::u8path(arg);
         else throw std::runtime_error("Unexpected argument: " + arg);
@@ -449,6 +464,7 @@ int spirula_capture_main(int argc, char** argv) try {
     auto opt = read_options(config);
     if (!method.empty()) opt.partition = method;
     if (!mask.empty()) opt.partition_mask = mask;
+    if (progressive) opt.progressive_resolution = *progressive;
     std::signal(SIGINT, [](int) { interrupted.store(true); });
     return run_capture(root, output, opt);
 } catch (const PartitionCancelled&) {

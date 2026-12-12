@@ -48,7 +48,7 @@ bool check(bool enable) {
         dc.view(), dc_grad.view(), radii.view(), {},
         0.0f, 0.0f, 0.005f, 0.05f, 0.0f, 10.0f, 0.0f, 0.0f, 0.0f,
         0.0f, 0.0f, 0.0f, false, 0.0f, 0.0f, 0.0f, 0.0f, false,
-        {}, {}, {}, {}, {}, 7, {}, 1.0f, false, {}, enable);
+        {}, {}, {}, {}, {}, 7, {}, 1.0f, false, {}, {enable});
 
     const auto out = scales.read(), first = scale_m1.read(), second = scale_m2.read();
     const auto logits = opacs.read(), opacity_first = opac_m1.read(), opacity_second = opac_m2.read();

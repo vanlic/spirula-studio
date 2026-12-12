@@ -302,7 +302,6 @@ bool _rb_pixel_grad(int pix_id, float alpha, float4 color, float3 normal,
 // 2D backward (Vanilla3DGS / MipSplatting)
 // ---------------------------------------------------------------------------
 
-#ifndef SS_RASTER_NODEPTH
 struct Raster2dBwdParams {  // via params ring
     float* s_screen;    // [.., SCR2_STRIDE]
     int* gaussian_ids;   // kPacked only (fallback-backed otherwise)
@@ -420,16 +419,27 @@ void _rb2_step(int pix_id, int splat_idx, bool active,
     }
 }
 
+#ifdef SS_RASTER_NODEPTH
+[ForceInline]
+void rasterize_bwd_2d_body(uint3 wg, uint tid, uniform Raster2dBwdParams* pp) {
+#else
 [shader("compute")]
 [numthreads(32, 1, 1)]
 void rasterize_bwd_2d(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
                       uniform Raster2dBwdParams* pp) {
+#endif
     Raster2dBwdParams p = *pp;
     uint image_id = wg.x;
     uint tile_id = macro_tile_id(wg.y * TILE_SIZE_DY / TILE_SIZE_Y,
                                  wg.z * TILE_SIZE_DX / TILE_SIZE_X,
                                  p.tile_width, p.macro_log2);
     uint img_off = image_id * p.height * p.width;
+
+    uint tile = image_id * p.tile_height * p.tile_width + tile_id;
+    int range_start = p.tile_offsets[tile];
+    int range_end = tile + 1 == p.I * p.tile_height * p.tile_width
+        ? int(p.n_isects) : p.tile_offsets[tile + 1];
+    if (range_start == range_end) return;
 
     // ---- load pixel state (2 pixels per thread) ----
     if (tid == 0) _rb_binmax = 0u;
@@ -454,15 +464,6 @@ void rasterize_bwd_2d(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
     { uint prev; InterlockedMax(_rb_binmax, uint(bin_local + 1), prev); }
     GroupMemoryBarrierWithGroupSync();
     int bin_max = int(_rb_binmax) - 1;
-
-    int range_start = p.tile_offsets[image_id * p.tile_height * p.tile_width +
-                                     tile_id];
-    int range_end =
-        (image_id == p.I - 1 &&
-         tile_id == p.tile_width * p.tile_height - 1)
-            ? int(p.n_isects)
-            : p.tile_offsets[image_id * p.tile_height * p.tile_width +
-                             tile_id + 1];
 
     float cull_bx0 = float(wg.z * TILE_SIZE_DX);
     float cull_by0 = float(wg.y * TILE_SIZE_DY);
@@ -489,10 +490,12 @@ void rasterize_bwd_2d(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
                 c_xy = scr2_xy(c_row);
                 if (c_opac > ALPHA_THRESHOLD) {
                     float kk = 0.5f / kernel_reach(c_opac, p.kernel_cut);
+                    // Pixel centers with 0.01 px rounding margin, as in CUDA.
+                    const float inset = 0.49f;
                     ok = ellipse_box_overlap_test(
-                        c_conic * kk, cull_bx0 - c_xy.x,
-                        cull_bx0 + TILE_SIZE_DX - c_xy.x, cull_by0 - c_xy.y,
-                        cull_by0 + TILE_SIZE_DY - c_xy.y);
+                        c_conic * kk, cull_bx0 + inset - c_xy.x,
+                        cull_bx0 + (TILE_SIZE_DX - inset) - c_xy.x, cull_by0 + inset - c_xy.y,
+                        cull_by0 + (TILE_SIZE_DY - inset) - c_xy.y);
                 }
             }
             uint prefix = WavePrefixCountBits(ok);
@@ -542,7 +545,9 @@ void rasterize_bwd_2d(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
                 splat.xy = scr2_xy(s_row);
                 splat.conic = scr2_conic(s_row);
                 splat.opac = scr2_opac(s_row);
+#ifndef SS_RASTER_NODEPTH
                 splat.depth = scr2_depth(s_row);
+#endif
                 splat.rgb = scr2_rgb(s_row);
             }
             Frag2d_ v_splat = {float2(0.0f), 0.0f, float3(0.0f), 0.0f,
@@ -569,7 +574,9 @@ void rasterize_bwd_2d(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
                 _rb_atomic_add(v_row + SCR2_CONIC + 1, v_splat.conic.y);
                 _rb_atomic_add(v_row + SCR2_CONIC + 2, v_splat.conic.z);
                 _rb_atomic_add(v_row + SCR2_OPAC, v_splat.opac);
+#ifndef SS_RASTER_NODEPTH
                 _rb_atomic_add(v_row + SCR2_DEPTH, v_splat.depth);
+#endif
                 _rb_atomic_add(v_row + SCR2_RGB, v_splat.rgb.x);
                 _rb_atomic_add(v_row + SCR2_RGB + 1, v_splat.rgb.y);
                 _rb_atomic_add(v_row + SCR2_RGB + 2, v_splat.rgb.z);
@@ -603,8 +610,6 @@ void rasterize_bwd_2d(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
         GroupMemoryBarrierWithGroupSync();
     }
 }
-
-#endif
 
 // ---------------------------------------------------------------------------
 // 3DGUT backward, and 2DGS's (kSurfel)

@@ -618,11 +618,11 @@ the engine level.
   accumulation order and upstream near-tie blend-order differences.
   `rasterize_bwd_nodepth.slang` compiles the shared raster body with
   `SS_RASTER_NODEPTH`, specializing away the depth VJP when render-depth gradients,
-  distortion and median depth are all absent. Selection uses those bindings,
-  with no footprint or tile-list heuristic. Both entries keep the same
-  compositing order and buffers. The existing 2D and full 3DGUT modules
-  remain byte-identical, including their atomic and int64 variants.
-  RTX 5070, three interleaved pairs with 100 ms warmup per stage: the
+  distortion and median depth are all absent. The 2D and 3DGUT entries
+  keep the same compositing order as their full variants. For 2D splats
+  the backward cull bounds the pixel centers with a 0.01 px margin.
+  The 2D parity test compares absent and explicitly zero depth gradients.
+  For 3DGUT on an RTX 5070, three interleaved pairs with 100 ms warmup per stage: the
   depth-free entry reduces backward time 5.3–21.3% across tiny, large,
   mixed, heavy-tail, clustered and transparent splats at 1237x822.
   A 2M-splat mixed case takes 2.085 ms against 2.495 ms (16.4% less).

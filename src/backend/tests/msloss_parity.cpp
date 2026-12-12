@@ -189,8 +189,8 @@ void run_ms_cfg(Rng& r, const MsCfg& c) {
         for (auto& x : m) x = r.uf(0, 1) < 0.8f ? 1 : 0;
         if (c.mask_pattern != 0) {
             for (int64_t i = 0; i < npa; ++i)
-                m[i] = c.mask_pattern == 1 && (i / (Ha * Wa)) % 3 != 0 &&
-                       (i % Wa) >= Wa / 8;
+                m[i] = c.mask_pattern == 3 ? (i % Wa >= Wa / 2 || i == 0)
+                    : c.mask_pattern == 1 && (i / (Ha * Wa)) % 3 != 0 && (i % Wa) >= Wa / 8;
         }
         ref_alpha = upload(m);
     }
@@ -501,6 +501,12 @@ int main(int argc, char** argv) {
         c.rgb_pattern = pattern;
         run_ms_cfg(matched, c);
     }
+
+    MsCfg edge{"ssim_bt_mask_edge", 2, 79, 119, 2, 0, 0, 0, 0, 45, 71,
+        true, false, true, (int)DensifyLossMapMode::SsimContrastStruct,
+        0.9f, 0.5f, -1.0f, (int)PerceptualLoss::SsimBlurTolerant};
+    edge.mask_pattern = 3;
+    run_ms_cfg(matched, edge);
 
     auto write_all = [&](const char* path) {
         std::ofstream f(path, std::ios::binary);

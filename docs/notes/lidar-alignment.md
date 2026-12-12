@@ -76,9 +76,34 @@ bias. The nudges use the step's learning rates independently of the residual
 and Adam moments.
 The model stays in metric space. In joint runs the photo batch layout selects
 the fused or separate optimizer, and both updates use that layout's Adam
-state and the configured quantization level. The LiDAR pass uses separate
-projection backward and updates geometry only. `--lidar-weight 0` leaves
+state and the configured quantization level. The LiDAR pass updates
+geometry only. `--lidar-weight 0` leaves
 normal training active.
+
+With automatic binning, the LiDAR pass uses 8 px tiles to skip gaps between
+returns. The photo pass tunes its tile size independently. An explicit
+`--bin-tile-size` applies to both passes.
+
+For 3DGS and Mip with 8 px tiles, the depth rasterizer deduplicates the
+four pixel neighbors of each return. It backpropagates only through these
+pixels. While pruning tracks maximum splat weights, the forward pass still
+visits every pixel of each active tile and records the weights there.
+Otherwise it renders only the selected pixels. Views covering more than
+one eighth of the image use the general rasterizer. Set
+`SS_NO_LIDAR_SPARSE=1` to compare against that path with the same tile mask.
+
+The sparse backward pass records the screen row of each contributing
+splat. A LiDAR view has one camera, so every splat has at most one row.
+Geometry Adam projects that row's gradient back to world space in registers.
+Other splats still receive their normal moment updates and any applicable
+shape bias. Steps that clear accumulated gradients in the optimizer use
+separate projection backward. Set `SS_NO_LIDAR_FUSION=1` to force that path.
+
+`lidar_adam_test bench` times the two paths on a fixed scene of seven
+million splats and 400 returns. It alternates their order and reports
+the median of 11 ten-update batches per path after warmup. These times
+cover only the LiDAR update. For a joint run, compare step times from
+the same checkpoint with a fixed sampling seed and bin tile size.
 
 ## One-click Zhizhi reconstruction
 
@@ -113,6 +138,18 @@ Each part uses the `lidar-pinhole` training preset. It splits fisheye photos
 into perspective views, warps their masks with them, and defaults to SH
 degree 0, a 7,000,000 splat cap, and 30,000 steps.
 The merged count depends on how many splats the ownership merge retains.
+
+One-click runs enable [progressive resolution](../progressive-resolution.md)
+by default. Each part starts at a quarter of the photo width and height,
+then moves to half and full size around 10% and 30% of the run. Switches
+align with dataset passes, so short runs can skip stages. The splat budget
+grows with the image size. LiDAR sampling continues at every stage.
+
+For full-size photos from the start, turn off **Progressive resolution** in
+the capture panel, pass `--progressive-resolution false` to `spirula capture`,
+or set `"progressive_resolution": false` in the capture JSON. An explicit GUI
+or CLI choice overrides the file. Standalone `spirula train lidar-pinhole`
+keeps its own default of full resolution.
 
 Save settings as `spirula-capture.json` in the capture folder or choose a JSON
 file in the GUI. Use `--config FILE` in the CLI to select a different file.

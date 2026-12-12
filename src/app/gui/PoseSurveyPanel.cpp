@@ -96,6 +96,9 @@ void PoseSurveyPanel::drawCapture() {
     ui::Combo(F::partition_mask, &capture_mask_,
               {&M::capture_mask_default, &M::capture_mask_spirula, &M::capture_mask_lcc});
     ui::help_on_hover(F::partition_mask_help);
+    ui::Combo(F::progressive_resolution, &capture_progressive_,
+              {&M::capture_progressive_default, &M::capture_progressive_on, &F::choice_off});
+    ui::help_on_hover(F::progressive_resolution_help);
     ImGui::BeginDisabled(capture_root_.empty() || picker_.is_open());
     if (ui::Button(M::capture_start)) {
         namespace i18n = spirula::i18n;
@@ -106,6 +109,8 @@ void PoseSurveyPanel::drawCapture() {
             args.insert(args.end(), {"--partition", capture_method_ == 1 ? "lcc" : "voronoi"});
         if (capture_mask_ != 0)
             args.insert(args.end(), {"--partition-mask", capture_mask_ == 1 ? "spirula" : "lcc"});
+        if (capture_progressive_ != 0)
+            args.insert(args.end(), {"--progressive-resolution", capture_progressive_ == 1 ? "true" : "false"});
         log_.clear();
         status_.clear();
         capture_model_.clear();

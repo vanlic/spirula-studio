@@ -15,3 +15,4 @@
 #include "kernels/raster/RasterizationEval3DFwd.cuh"
 #include "kernels/raster/RasterizationEval3DBwd.cuh"
 #include "kernels/raster/RasterizationMomentsFwd.cuh"
+#include "kernels/raster/LidarRaster.cuh"

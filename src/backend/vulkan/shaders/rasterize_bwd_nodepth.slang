@@ -4,6 +4,13 @@
 
 [shader("compute")]
 [numthreads(32, 1, 1)]
+void rasterize_bwd_2d_nodepth(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
+                             uniform Raster2dBwdParams* pp) {
+    rasterize_bwd_2d_body(wg, tid, pp);
+}
+
+[shader("compute")]
+[numthreads(32, 1, 1)]
 void rasterize_bwd_3dgut_nodepth(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
                                 uniform Raster3dgutBwdParams* pp) {
     rasterize_bwd_3dgut_body(wg, tid, pp);

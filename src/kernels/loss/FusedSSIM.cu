@@ -1177,7 +1177,7 @@ __device__ __forceinline__ float _bt_ssim(float mu1, float mu2, float s11, float
 // The render's window sums wait in registers while the blurred render's take
 // the same shared buffer: 30 KB at T = 16. T = 24 (47.7 KB) needs 198
 // registers here, one block per SM, and ran 10% slower; Vulkan takes it.
-template<int T, int kF1 = -1, int kF2 = -1>
+template<int T, bool masked, int kF1, int kF2>
 __global__ void __launch_bounds__(256) _ssim_bt_kernel(
     int B, int H, int W,
     SsimImg img1, SsimImg img2,
@@ -1205,6 +1205,22 @@ __global__ void __launch_bounds__(256) _ssim_bt_kernel(
     const int tid = threadIdx.x;
     const int b = blockIdx.z;
     const int sx0 = blockIdx.x * T, sy0 = blockIdx.y * T;
+    if constexpr (masked) {
+        static_assert(T * T == kThreads);
+        const int x = sx0 + tid % T, y = sy0 + tid / T;
+        const bool inside = x < W && y < H;
+        bool keep = inside && get_pix_value(masks, b, y, x, B_mask, H_mask, W_mask, H, W);
+        // Masked centers score one. Only the blur adjoint needs an explicit zero.
+        if (!__syncthreads_or(keep)) {
+            if (inside && g_blur) {
+                size_t o = (((size_t)b * H + y) * W + x) * 3;
+                g_blur[o] = g_blur[o + 1] = g_blur[o + 2] = 0.0f;
+            }
+            if (tid == 0 && out_val)
+                atomicAdd(out_val, float(min(T, W - sx0) * min(T, H - sy0)) / (float(B) * H * W));
+            return;
+        }
+    }
     float* lm_out = map_mode != 0 ? loss_map : nullptr;
     const float grad = dL_dmap / (3.0f * B * W * H);
     float* tile = sm;                       // [L][L][2]
@@ -2265,7 +2281,9 @@ static void _launch_ssim_bt(
     });
     CHECK_DEVICE_ERROR(cudaGetLastError());
     with_f12([&](auto f1, auto f2) {
-        _ssim_bt_kernel<16, decltype(f1)::value, decltype(f2)::value><<<grid, 256>>>(
+        auto kernel = masks ? _ssim_bt_kernel<16, true, decltype(f1)::value, decltype(f2)::value>
+                            : _ssim_bt_kernel<16, false, decltype(f1)::value, decltype(f2)::value>;
+        kernel<<<grid, 256>>>(
             B, H, W, img1, img2, blurred, norm, masks, B_mask, H_mask, W_mask, sat, mask_w,
             dL_dmap, dL_dimg1, g_blur, val, map_weight, map, map_mode);
     });

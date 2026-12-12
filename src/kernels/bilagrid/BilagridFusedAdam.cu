@@ -1,24 +1,5 @@
-// Fused bilagrid optimizer: image-loss gradient (sparse, per-batch) + TV loss
-// gradient (computed inline from grid neighborhood) + Adam update (float or
-// uint8 quantized). Replaces the previous chain of
-//     dense bilagrid_*_grads (atomicAdd from image-loss backward)
-//     -> tv_loss_backward (writes more into the same dense grad)
-//     -> fused_adam_step{,_8bit} (reads dense grad, updates grids+moments)
-//
-// The image gradient is now stored sparse over the camera axis as
-// [C_batch, C, L, H, W] -- usually 12 KB per batch image instead of the
-// full [N_grids, C, L, H, W] table (often >100 MB on photogrammetry-scale
-// scenes). The TV gradient is local per cell so we can recompute it on the
-// fly during the optimizer pass; nothing needs to be materialized for it.
-//
-// One template instantiation per channel count and quantize-mode covers all
-// bilagrid types (RGB affine=12, RGB ppisp/loglinear=9, normal=3, depth=2).
-//
-// Trade-off: an Adam update is now ONLY applied to cells whose camera appears
-// in the current batch. Cells of untouched cameras get neither image-loss nor
-// TV gradient that step. In practice training cycles through every camera, so
-// untouched cameras catch up across iterations -- this is the "lossless" mode
-// the user signed off on.
+// Grid values and optimizer states share 256-cell blocks. TV reads adjacent
+// blocks in place and can observe either side of a neighbor's update.
 
 #include "kernels/bilagrid/BilagridConfig.cuh"
 #include "kernels/bilagrid/BilagridReader.cuh"
@@ -34,29 +15,27 @@ namespace cg = cooperative_groups;
 #endif
 
 
-// Block-wide min/max reduce of a float2 (lo, hi). Used to compute per-256-cell
-// value-quant bounds (one float2 per CUDA block, mirroring the codec layout).
-template<int BLOCK_SIZE>
-__device__ __forceinline__ float2 _bg_block_reduce_minmax_f2(float2 mm) {
-    cg::thread_block block = cg::this_thread_block();
-    cg::thread_block_tile<WARP_SIZE> warp = cg::tiled_partition<WARP_SIZE>(block);
+template<typename T>
+__device__ __forceinline__ T bg_warp_bounds(cg::thread_block_tile<WARP_SIZE> warp, T mm) {
     mm.x = cg::reduce(warp, mm.x, cg::less<float>());
     mm.y = cg::reduce(warp, mm.y, cg::greater<float>());
-    __shared__ float2 _bg_v_stage[BLOCK_SIZE / WARP_SIZE];
+    if constexpr (sizeof(T) == sizeof(float4)) {
+        mm.z = cg::reduce(warp, mm.z, cg::less<float>());
+        mm.w = cg::reduce(warp, mm.w, cg::greater<float>());
+    }
+    return mm;
+}
+
+template<int BLOCK_SIZE, typename T>
+__device__ __forceinline__ T bg_block_bounds(T mm) {
+    constexpr int warps = BLOCK_SIZE / WARP_SIZE;
+    static_assert(warps <= WARP_SIZE && BLOCK_SIZE % WARP_SIZE == 0);
+    auto warp = cg::tiled_partition<WARP_SIZE>(cg::this_thread_block());
+    __shared__ T partial[warps];
+    mm = bg_warp_bounds(warp, mm);
+    if (warp.thread_rank() == 0) partial[threadIdx.x / WARP_SIZE] = mm;
     __syncthreads();
-    if (threadIdx.x % WARP_SIZE == 0)
-        _bg_v_stage[threadIdx.x / WARP_SIZE] = mm;
-    __syncthreads();
-    mm = (threadIdx.x < BLOCK_SIZE / WARP_SIZE)
-        ? _bg_v_stage[threadIdx.x]
-        : float2{1e30f, -1e30f};
-    mm.x = cg::reduce(warp, mm.x, cg::less<float>());
-    mm.y = cg::reduce(warp, mm.y, cg::greater<float>());
-    __syncthreads();
-    if (threadIdx.x < BLOCK_SIZE / WARP_SIZE)
-        _bg_v_stage[threadIdx.x] = mm;
-    __syncthreads();
-    return _bg_v_stage[threadIdx.x / WARP_SIZE];
+    return bg_warp_bounds(warp, partial[warp.thread_rank() % warps]);
 }
 
 
@@ -75,7 +54,7 @@ __global__ void bilagrid_encode_q16_kernel(
     const bool inside = idx < total_cells;
     float v = inside ? grids[idx] : 0.0f;
     float2 mm = inside ? float2{v, v} : float2{1e30f, -1e30f};
-    mm = _bg_block_reduce_minmax_f2<BLOCK_SIZE>(mm);
+    mm = bg_block_bounds<BLOCK_SIZE>(mm);
     if (inside) bilagrid_encode_q16(grids_q16, idx, v, mm);
     if (threadIdx.x == 0) value_bounds[blockIdx.x] = mm;
 }
@@ -96,12 +75,95 @@ void bilagrid_encode_q16_launch(
     CHECK_DEVICE_ERROR(cudaGetLastError());
 }
 
+template<int BLOCK_SIZE, int C, bool QUANT, bool VALUE_QUANT>
+__device__ __forceinline__ void bg_grad_and_value(
+    const float* grids, const uint16_t* grids_q16, const float2* value_bounds,
+    const float* image_grad, const int* cam_indices, int N_grids, int C_batch,
+    int L, int H, int W, float tv_weight, float grad_scale,
+    int64_t& idx, bool& inside, float& v, float& x
+) {
+    const int64_t total_cells =
+        (int64_t)N_grids * (int64_t)C * (int64_t)L * (int64_t)H * (int64_t)W;
+    idx = (int64_t)blockIdx.x * BLOCK_SIZE + threadIdx.x;
+    inside = idx < total_cells;
+    const int64_t spatial = int64_t(L) * H * W;
+    const bool channel_group = !VALUE_QUANT && !QUANT && tv_weight > 0 && spatial <= BLOCK_SIZE;
+    if (channel_group) {
+        idx = (blockIdx.x / C * spatial + threadIdx.x) * C + blockIdx.x % C;
+        inside = threadIdx.x < spatial;
+    }
+
+    int cam = 0, l = 0, h = 0, w = 0;
+    if (inside) {
+        if (L == 8 && H == 16 && W == 16 && idx <= UINT32_MAX) {
+            const unsigned t = unsigned(idx) / C;
+            w = t & 15;
+            h = (t >> 4) & 15;
+            l = (t >> 8) & 7;
+            cam = t >> 11;
+        } else {
+            int64_t t = idx / C;
+            w = int(t % W); t /= W;
+            h = int(t % H); t /= H;
+            l = int(t % L); t /= L;
+            cam = int(t);
+        }
+    }
+
+    float image_g = 0.0f;
+    if (inside) {
+        const int64_t per_slot = (int64_t)L * H * W * C;
+        const int64_t cell_off = idx - cam * per_slot;
+        if (cam_indices == nullptr) {
+            if (cam < C_batch)
+                image_g = image_grad[(int64_t)cam * per_slot + cell_off];
+        } else {
+            for (int b = 0; b < C_batch; ++b) {
+                if (cam_indices[b] == cam)
+                    image_g += image_grad[(int64_t)b * per_slot + cell_off];
+            }
+        }
+    }
+
+    BilagridReader br;
+    if constexpr (VALUE_QUANT) br = BilagridReader::from_q16(grids_q16, value_bounds);
+    else                       br = BilagridReader(grids);
+
+    x = inside ? br[idx] : 0.0f;
+    float tv_g = 0.0f;
+    if (inside && tv_weight > 0.0f) {
+        const float s  = tv_weight / (6.0f * (float)N_grids);
+        const float sx = s / (float)(L * H * (W - 1));
+        const float sy = s / (float)(L * (H - 1) * W);
+        const float sz = s / (float)((L - 1) * H * W);
+
+        const int64_t sx_step = (int64_t)C;
+        const int64_t sy_step = (int64_t)W * C;
+        const int64_t sz_step = (int64_t)H * W * C;
+
+        if (w > 0)     tv_g += (x - br[idx - sx_step]) * sx;
+        if (w < W - 1) tv_g += (x - br[idx + sx_step]) * sx;
+        if (h > 0)     tv_g += (x - br[idx - sy_step]) * sy;
+        if (h < H - 1) tv_g += (x - br[idx + sy_step]) * sy;
+        if (l > 0)     tv_g += (x - br[idx - sz_step]) * sz;
+        if (l < L - 1) tv_g += (x - br[idx + sz_step]) * sz;
+    }
+
+    v = image_g * grad_scale + tv_g;
+    if (!isfinite(v)) v = 0.0f;
+    if (channel_group) __syncthreads();
+}
+
+static int bg_optim_blocks(int N, int C, int L, int H, int W, int block_size,
+                           bool quantize, bool value_quantize, float tv_weight) {
+    const int64_t spatial = int64_t(L) * H * W;
+    if (!quantize && !value_quantize && tv_weight > 0 && spatial > 0 && spatial <= block_size)
+        return N * C;
+    return int((spatial * N * C + block_size - 1) / block_size);
+}
+
 template<int BLOCK_SIZE, int C, bool QUANT, int QUANT_BITS, bool VALUE_QUANT>
 __global__ void fused_bilagrid_tv_adam_kernel(
-    // Parameter table. Channel-last layout: the C channels of a single (l,h,w)
-    // cell are contiguous, then (cam, l, h, w) sweep outer. When !VALUE_QUANT
-    // `grids` is the canonical fp32 store (read+write). When VALUE_QUANT it is
-    // null and the canonical store is `grids_q16` + per-256-cell float2 bounds.
     float* __restrict__ grids,                  // [N_grids, L, H, W, C] -- null when VALUE_QUANT
     uint16_t* __restrict__ grids_q16,           // [total_cells]      when VALUE_QUANT
     float2*   __restrict__ value_bounds,        // [n_blocks]         when VALUE_QUANT
@@ -125,93 +187,17 @@ __global__ void fused_bilagrid_tv_adam_kernel(
     static constexpr float beta1 = 0.9f;
     static constexpr float beta2 = 0.999f;
 
-    const int64_t total_cells =
-        (int64_t)N_grids * (int64_t)C * (int64_t)L * (int64_t)H * (int64_t)W;
-    const int64_t idx =
-        (int64_t)blockIdx.x * BLOCK_SIZE + (int64_t)threadIdx.x;
-    const bool inside = idx < total_cells;
+    int64_t idx;
+    bool inside;
+    float v, x;
+    bg_grad_and_value<BLOCK_SIZE, C, QUANT, VALUE_QUANT>(
+        grids, grids_q16, value_bounds, image_grad, cam_indices, N_grids, C_batch,
+        L, H, W, tv_weight, grad_scale, idx, inside, v, x);
 
-    // Decode (cam, l, h, w, ci) from the flat index. Layout: C innermost.
-    int cam = 0, ci = 0, l = 0, h = 0, w = 0;
-    if (inside) {
-        int64_t t = idx;
-        ci  = (int)(t % C); t /= C;
-        w   = (int)(t % W); t /= W;
-        h   = (int)(t % H); t /= H;
-        l   = (int)(t % L); t /= L;
-        cam = (int)t;
-    }
-
-    // ---- Image gradient ---------------------------------------------------
-    // Linear scan over batch slots looking for any whose camera matches this
-    // cell's `cam`. For the typical 1- to ~10-image batch this is trivial;
-    // also covers duplicate cam_indices (multiple batch images on same cam
-    // sum, just like the previous dense atomicAdd path would have done).
-    //
-    // When cam_indices is null we're in identity mode (batch slot b == cam b),
-    // so the only batch slot contributing to cell `cam` is b == cam (if it's
-    // in range).
-    float image_g = 0.0f;
-    if (inside) {
-        const int64_t per_slot = (int64_t)L * H * W * C;
-        const int64_t cell_off =
-            ((((int64_t)l * H + h) * W + w) * C) + ci;
-        if (cam_indices == nullptr) {
-            if (cam < C_batch)
-                image_g = image_grad[(int64_t)cam * per_slot + cell_off];
-        } else {
-            for (int b = 0; b < C_batch; ++b) {
-                if (cam_indices[b] == cam)
-                    image_g += image_grad[(int64_t)b * per_slot + cell_off];
-            }
-        }
-    }
-
-    // Grid reader: passes through fp32 or decodes from 16-bit packed bytes per
-    // cell. Uniform dispatch (one ptr-load branch in `operator[]`), no warp
-    // divergence. Across-block TV neighbor reads pick up whatever the other
-    // block has already written this step -- same partial-update semantic as
-    // the existing fp32 path.
-    BilagridReader br;
-    if constexpr (VALUE_QUANT) br = BilagridReader::from_q16(grids_q16, value_bounds);
-    else                       br = BilagridReader(grids);
-
-    // ---- TV gradient (inline, same formula as tv_loss_backward_kernel) ----
-    // Spatial neighbors at the same channel are stride C apart in channel-last
-    // (W neighbor), W*C (H neighbor), H*W*C (L neighbor).
-    float tv_g = 0.0f;
-    if (inside && tv_weight > 0.0f) {
-        // Constants from tv_loss_backward.
-        const float s  = tv_weight / (6.0f * (float)N_grids);
-        const float sx = s / (float)(L * H * (W - 1));
-        const float sy = s / (float)(L * (H - 1) * W);
-        const float sz = s / (float)((L - 1) * H * W);
-
-        const int64_t cam_base = (int64_t)cam * L * H * W * C;
-        const int64_t self_off = (((int64_t)l * H + h) * W + w) * C + ci;
-        const float val = br[cam_base + self_off];
-
-        const int64_t sx_step = (int64_t)C;
-        const int64_t sy_step = (int64_t)W * C;
-        const int64_t sz_step = (int64_t)H * W * C;
-
-        if (w > 0)     tv_g += (val - br[cam_base + self_off - sx_step]) * sx;
-        if (w < W - 1) tv_g += (val - br[cam_base + self_off + sx_step]) * sx;
-        if (h > 0)     tv_g += (val - br[cam_base + self_off - sy_step]) * sy;
-        if (h < H - 1) tv_g += (val - br[cam_base + self_off + sy_step]) * sy;
-        if (l > 0)     tv_g += (val - br[cam_base + self_off - sz_step]) * sz;
-        if (l < L - 1) tv_g += (val - br[cam_base + self_off + sz_step]) * sz;
-    }
-
-    float v = image_g * grad_scale + tv_g;
-    if (!isfinite(v)) v = 0.0f;
-
-    // ---- Adam update ------------------------------------------------------
     const float step_f   = (float)adam_step;
     const float inv_bc1  = 1.0f / (1.0f - powf(beta1, step_f));
     const float inv_bc2  = 1.0f / (1.0f - powf(beta2, step_f));
 
-    float x = inside ? br[idx] : 0.0f;
     float g1, g2;
 
     using QState = QuantizedAdamState<QUANT_BITS, BLOCK_SIZE>;
@@ -240,7 +226,7 @@ __global__ void fused_bilagrid_tv_adam_kernel(
     // -> new bound, encode new value against new bound, write bound (thread 0).
     if constexpr (VALUE_QUANT) {
         float2 vmm = inside ? float2{x, x} : float2{1e30f, -1e30f};
-        vmm = _bg_block_reduce_minmax_f2<BLOCK_SIZE>(vmm);
+        vmm = bg_block_bounds<BLOCK_SIZE>(vmm);
         if (inside) bilagrid_encode_q16(grids_q16, idx, x, vmm);
         if (threadIdx.x == 0) value_bounds[blockIdx.x] = vmm;
     } else {
@@ -319,9 +305,7 @@ void fused_bilagrid_tv_adam(
     cudaStream_t stream
 ) {
     constexpr int BLOCK_SIZE = 256;
-    const int64_t total_cells =
-        (int64_t)N_grids * (int64_t)C * (int64_t)L * (int64_t)H * (int64_t)W;
-    int blocks = (int)((total_cells + BLOCK_SIZE - 1) / BLOCK_SIZE);
+    const int blocks = bg_optim_blocks(N_grids, C, L, H, W, BLOCK_SIZE, quantize, value_quantize, tv_weight);
     if (blocks == 0) return;
 
     #define LAUNCH(CC, QQ, BB, VQ) \
@@ -358,24 +342,6 @@ void fused_bilagrid_tv_adam(
 }
 
 
-// ============================================================================
-// AdaGrad variant -- same image_grad + TV-from-neighbors pipeline, but with
-// AdaGrad update:
-//     accum += g*g
-//     x    -= lr * g / (sqrt(accum) + eps)
-// Hyperparameter mapping requested:
-//   lr_decay = 0           (no per-step lr decay; caller does scheduling)
-//   weight_decay = 0       (no L2)
-//   initial_accumulator_value = 0  (matches all-zero state on first step)
-//   eps = 1e-15            (matches QuantizedTensorLog::kEps)
-//
-// Quantization path stores `accum` (NOT sqrt(accum)) through
-// QuantizedTensorLog<QUANT_BITS, BLOCK_SIZE> -- block-wise log encoding gives
-// uniform relative precision across the orders of magnitude AdaGrad's
-// accumulator spans during training. bounds is float2 per block (log-domain
-// min/max).
-// ============================================================================
-
 template<int BLOCK_SIZE, int C, bool QUANT, int QUANT_BITS, bool VALUE_QUANT>
 __global__ void fused_bilagrid_tv_adagrad_kernel(
     float* __restrict__ grids,                  // null when VALUE_QUANT
@@ -394,74 +360,13 @@ __global__ void fused_bilagrid_tv_adagrad_kernel(
 ) {
     static constexpr float eps = 1e-15f;
 
-    const int64_t total_cells =
-        (int64_t)N_grids * (int64_t)C * (int64_t)L * (int64_t)H * (int64_t)W;
-    const int64_t idx =
-        (int64_t)blockIdx.x * BLOCK_SIZE + (int64_t)threadIdx.x;
-    const bool inside = idx < total_cells;
+    int64_t idx;
+    bool inside;
+    float v, x;
+    bg_grad_and_value<BLOCK_SIZE, C, QUANT, VALUE_QUANT>(
+        grids, grids_q16, value_bounds, image_grad, cam_indices, N_grids, C_batch,
+        L, H, W, tv_weight, grad_scale, idx, inside, v, x);
 
-    // Decode (cam, l, h, w, ci) -- same layout as Adam kernel.
-    int cam = 0, ci = 0, l = 0, h = 0, w = 0;
-    if (inside) {
-        int64_t t = idx;
-        ci  = (int)(t % C); t /= C;
-        w   = (int)(t % W); t /= W;
-        h   = (int)(t % H); t /= H;
-        l   = (int)(t % L); t /= L;
-        cam = (int)t;
-    }
-
-    // ---- Image gradient (sparse over batch slots) -----------------------
-    float image_g = 0.0f;
-    if (inside) {
-        const int64_t per_slot = (int64_t)L * H * W * C;
-        const int64_t cell_off =
-            ((((int64_t)l * H + h) * W + w) * C) + ci;
-        if (cam_indices == nullptr) {
-            if (cam < C_batch)
-                image_g = image_grad[(int64_t)cam * per_slot + cell_off];
-        } else {
-            for (int b = 0; b < C_batch; ++b) {
-                if (cam_indices[b] == cam)
-                    image_g += image_grad[(int64_t)b * per_slot + cell_off];
-            }
-        }
-    }
-
-    // Grid reader: see Adam kernel comment.
-    BilagridReader br;
-    if constexpr (VALUE_QUANT) br = BilagridReader::from_q16(grids_q16, value_bounds);
-    else                       br = BilagridReader(grids);
-
-    // ---- TV gradient (inline, same formula as Adam kernel) --------------
-    float tv_g = 0.0f;
-    if (inside && tv_weight > 0.0f) {
-        const float s  = tv_weight / (6.0f * (float)N_grids);
-        const float sx = s / (float)(L * H * (W - 1));
-        const float sy = s / (float)(L * (H - 1) * W);
-        const float sz = s / (float)((L - 1) * H * W);
-
-        const int64_t cam_base = (int64_t)cam * L * H * W * C;
-        const int64_t self_off = (((int64_t)l * H + h) * W + w) * C + ci;
-        const float val = br[cam_base + self_off];
-
-        const int64_t sx_step = (int64_t)C;
-        const int64_t sy_step = (int64_t)W * C;
-        const int64_t sz_step = (int64_t)H * W * C;
-
-        if (w > 0)     tv_g += (val - br[cam_base + self_off - sx_step]) * sx;
-        if (w < W - 1) tv_g += (val - br[cam_base + self_off + sx_step]) * sx;
-        if (h > 0)     tv_g += (val - br[cam_base + self_off - sy_step]) * sy;
-        if (h < H - 1) tv_g += (val - br[cam_base + self_off + sy_step]) * sy;
-        if (l > 0)     tv_g += (val - br[cam_base + self_off - sz_step]) * sz;
-        if (l < L - 1) tv_g += (val - br[cam_base + self_off + sz_step]) * sz;
-    }
-
-    float v = image_g * grad_scale + tv_g;
-    if (!isfinite(v)) v = 0.0f;
-
-    // ---- AdaGrad update --------------------------------------------------
-    float x = inside ? br[idx] : 0.0f;
     float accum;
 
     using QTL = QuantizedTensorLog<QUANT_BITS, BLOCK_SIZE>;
@@ -475,48 +380,27 @@ __global__ void fused_bilagrid_tv_adagrad_kernel(
 
     accum += v * v;
     x -= lr * v / (sqrtf(accum) + eps);
-    // Value writeback. fp32: direct store. VALUE_QUANT: block-reduce + encode.
+    float log_v = QUANT && inside ? QTL::forward_v(accum) : 0.0f;
+    [[maybe_unused]] float2 vmm = inside ? float2{x, x} : float2{1e30f, -1e30f};
+    [[maybe_unused]] float2 lm = inside ? float2{log_v, log_v} : float2{1e30f, -1e30f};
+    if constexpr (VALUE_QUANT && QUANT) {
+        float4 bounds = bg_block_bounds<BLOCK_SIZE>(float4{vmm.x, vmm.y, lm.x, lm.y});
+        vmm = {bounds.x, bounds.y};
+        mm = {bounds.z, bounds.w};
+    } else if constexpr (VALUE_QUANT) {
+        vmm = bg_block_bounds<BLOCK_SIZE>(vmm);
+    } else if constexpr (QUANT) {
+        mm = bg_block_bounds<BLOCK_SIZE>(lm);
+    }
     if constexpr (VALUE_QUANT) {
-        float2 vmm = inside ? float2{x, x} : float2{1e30f, -1e30f};
-        vmm = _bg_block_reduce_minmax_f2<BLOCK_SIZE>(vmm);
         if (inside) bilagrid_encode_q16(grids_q16, idx, x, vmm);
         if (threadIdx.x == 0) value_bounds[blockIdx.x] = vmm;
-    } else {
-        if (inside) grids[idx] = x;
+    } else if (inside) {
+        grids[idx] = x;
     }
 
-    // ---- Writeback -------------------------------------------------------
     if constexpr (QUANT) {
-        float log_v = inside ? QTL::forward_v(accum) : 0.0f;
-
-        // Block-reduce log-domain min/max for the new per-block bounds.
-        cg::thread_block block = cg::this_thread_block();
-        cg::thread_block_tile<WARP_SIZE> warp = cg::tiled_partition<WARP_SIZE>(block);
-        float2 lm = inside ? float2{log_v, log_v}
-                           : float2{1e30f, -1e30f};
-        lm.x = cg::reduce(warp, lm.x, cg::less<float>());
-        lm.y = cg::reduce(warp, lm.y, cg::greater<float>());
-        __shared__ float2 shared_reduce[BLOCK_SIZE / WARP_SIZE];
-        if (threadIdx.x % WARP_SIZE == 0)
-            shared_reduce[threadIdx.x / WARP_SIZE] = lm;
-        __syncthreads();
-        lm = (threadIdx.x < BLOCK_SIZE / WARP_SIZE)
-            ? shared_reduce[threadIdx.x]
-            : float2{1e30f, -1e30f};
-        lm.x = cg::reduce(warp, lm.x, cg::less<float>());
-        lm.y = cg::reduce(warp, lm.y, cg::greater<float>());
-        __syncthreads();
-        if (threadIdx.x < BLOCK_SIZE / WARP_SIZE)
-            shared_reduce[threadIdx.x] = lm;
-        __syncthreads();
-        mm = shared_reduce[threadIdx.x / WARP_SIZE];
-
-        // 8-bit: 1 byte per cell -- threads write independent bytes, no race.
-        // 4-bit: packs two cells per byte. Adjacent threads with the same
-        // (idx >> 1) race on a single read-modify-write. Serialize into two
-        // phases (even threads write first; sync; odd threads then read the
-        // post-phase-1 byte and merge their high nibble). The middle sync also
-        // doubles as the post-store barrier before the bounds write.
+        // Adjacent 4-bit codes share a byte, so the two writes must be ordered.
         if constexpr (QUANT_BITS == 4) {
             if (inside && ((threadIdx.x & 1) == 0))
                 QTL::encode_log(packed, idx, log_v, mm);
@@ -553,9 +437,7 @@ void fused_bilagrid_tv_adagrad(
     cudaStream_t stream
 ) {
     constexpr int BLOCK_SIZE = 256;
-    const int64_t total_cells =
-        (int64_t)N_grids * (int64_t)C * (int64_t)L * (int64_t)H * (int64_t)W;
-    int blocks = (int)((total_cells + BLOCK_SIZE - 1) / BLOCK_SIZE);
+    const int blocks = bg_optim_blocks(N_grids, C, L, H, W, BLOCK_SIZE, quantize, value_quantize, tv_weight);
     if (blocks == 0) return;
 
     #define LAUNCH(CC, QQ, BB, VQ) \

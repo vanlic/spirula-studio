@@ -697,6 +697,10 @@ void engine_fused_proj_bwd_optim_step(int step, const OptimConfig& cfg) {
 
 
 void engine_optim_step(int step, const OptimConfig& cfg) {
+    _engine_optim_step(step, cfg, nullptr);
+}
+
+void _engine_optim_step(int step, const OptimConfig& cfg, int32_t* lidar_rows) {
     StepTimingScope timing(StepPart::Optimizer, StepScale::Splats);
     if (engine().optim.use_fused_proj_bwd_optim && !cfg.lidar_update) {
         engine_fused_proj_bwd_optim_step(step, cfg);
@@ -785,6 +789,16 @@ void engine_optim_step(int step, const OptimConfig& cfg) {
     visit.counters = engine().optim.visit_counters.data_ptr();
     visit.skip_unrendered_reg = cfg.reg_rendered_only;
 
+    LidarOptim lidar{};
+    lidar.shape_bias = cfg.lidar_update;
+    if (lidar_rows) {
+        lidar.antialiased = engine().primitive == "mip";
+        lidar.rows = lidar_rows;
+        lidar.screen = engine().fwd.v_splats_s[0].data_ptr();
+        lidar.viewmat = reinterpret_cast<const float*>(engine().camera.viewmats.data_ptr());
+        lidar.intrinsics = engine().camera.intrins.data_ptr();
+        lidar.size = LidarTrainingView::size;
+    }
     fused_optim_3dgs_geometry(
         N,
         engine().world.means,     engine().grad.means,     engine().optim.g1_means,     engine().optim.g2_means,
@@ -808,7 +822,7 @@ void engine_optim_step(int step, const OptimConfig& cfg) {
         visit,
         grad_q, projective_depth_state(cfg),
         step + 1, per_splat_steps,
-        grad_scale, zero_grad, engine().pca_reg.v_opacities, cfg.lidar_update
+        grad_scale, zero_grad, engine().pca_reg.v_opacities, lidar
     );
     if (cfg.lidar_update) return;
 

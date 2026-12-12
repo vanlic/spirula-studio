@@ -25,6 +25,8 @@
 #include <engine/EngineInternal.h>
 #include <core/Tensor.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -211,7 +213,11 @@ void test_affine(Rng& r) {
                                         backend::kDefaultStream);
         readback_f(g_tight, out, 3 * np);
 
-        float* v_out = upload(r.vgrad(np, 3, -0.5f, 0.5f));
+        auto upstream = r.vgrad(np, 3, -0.5f, 0.5f);
+        // Exercise noncontiguous active lanes in the CUDA eight-lane reduction.
+        for (int64_t i = np / 2; i < np; i += 3)
+            std::fill_n(upstream.data() + 3 * i, 3, 0.0f);
+        float* v_out = upload(upstream);
         float* v_grid = alloc_zero<float>((int64_t)N_img * 12 * L * Hg * Wg);
         float* v_rgb = alloc_zero<float>(3 * np);
         bilagrid_patched_sample_backward_v1(
@@ -653,29 +659,27 @@ void test_tv(Rng& r) {
  * ======================================================================== */
 
 void test_fused_optim(Rng& r) {
-    // (C, quant_bits, value_quant, use_cam_indices, tv_weight)
     struct Cfg {
         int C, qbits;
         bool vq, cams;
         float tv_w;
+        int L = 4, H = 5, W = 6;
     };
-    // tv_weight > 0 only in the fp32-state configs: the cross-block TV
-    // neighbor race (see file header) shifts values by O(lr * tv) on every
-    // backend, which the loose tolerance absorbs — but through the QUANTIZED
-    // states' log-domain block bounds (log1p(sqrt(g2)/eps) of near-zero
-    // cells) the same shift rescales entire blocks of codes. llvmpipe runs
-    // blocks sequentially (systematically post-update neighbor reads), so
-    // quantized x tv_weight>0 is not comparable cross-backend at all.
-    const Cfg cfgs[4] = {
+    // In-place TV reads can shift a whole block's log bounds, so compare codes without TV.
+    const Cfg cfgs[] = {
         {12, 0, false, false, 0.5f},
         {9, 0, false, true, 0.25f},
         {2, 8, false, true, 0.0f},
         {9, 4, true, false, 0.0f},
+        {9, 8, true, true, 0.0f},
+        {9, 8, true, true, 0.0f, 8, 16, 16},
+        {9, 0, false, true, 0.25f, 8, 16, 16},
     };
-    const int N_grids = 3, L = 4, Hg = 5, Wg = 6, C_batch = 2;
+    const int N_grids = 3, C_batch = 2;
     const float lr = 1e-2f;
 
     for (const Cfg& c : cfgs) {
+        const int L = c.L, Hg = c.H, Wg = c.W;
         for (int variant = 0; variant < 2; variant++) {  // 0 adam, 1 adagrad
             Grid g =
                 make_grid(r, N_grids, c.C, L, Hg, Wg, -0.6f, 0.8f, c.vq);
@@ -895,7 +899,40 @@ void test_utils(Rng& r) {
 
 /* ======================================================================== */
 
+static int bench_adagrad() {
+    constexpr int N = 5240, C = 9, L = 8, H = 16, W = 16;
+    Rng r(42);
+    Grid g = make_grid(r, N, C, L, H, W, -0.6f, 0.8f, true);
+    auto* grad = upload(r.vec(C * L * H * W, -0.3f, 0.3f));
+    auto* cams = upload(std::vector<int>{N / 2});
+    auto* packed = alloc_zero<uint8_t>(g.cells);
+    auto* bounds = alloc_zero<float2>((g.cells + 255) / 256);
+    auto* tv = alloc_zero<float>(1);
+    using Clock = std::chrono::steady_clock;
+    for (bool loss : {false, true}) {
+        std::vector<double> ms;
+        for (int round = 0; round < 12; ++round) {
+            backend::device_synchronize();
+            auto t = Clock::now();
+            for (int j = 0; j < 10; ++j) {
+                if (loss)
+                    tv_loss_forward(g.reader(true), tv, N, C, L, H, W, backend::kDefaultStream);
+                else
+                    fused_bilagrid_tv_adagrad(nullptr, g.q16, g.vbounds, nullptr, packed, bounds,
+                        grad, cams, N, 1, C, L, H, W, 0.04f, 10.0f, 1.0f, true, 8, true, backend::kDefaultStream);
+            }
+            backend::device_synchronize();
+            if (round) ms.push_back(std::chrono::duration<double, std::milli>(Clock::now() - t).count() / 10);
+        }
+        std::sort(ms.begin(), ms.end());
+        std::printf("%s median %.3f ms\n", loss ? "TV loss" : "AdaGrad", ms[ms.size() / 2]);
+    }
+    readback_f(g_loose, tv, 1);
+    return std::isfinite(g_loose.back()) && g_loose.back() > 0.0f ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
+    if (argc == 2 && !std::strcmp(argv[1], "bench")) return bench_adagrad();
     if (argc != 3 ||
         (std::strcmp(argv[1], "dump") && std::strcmp(argv[1], "compare"))) {
         std::fprintf(stderr, "usage: %s dump|compare <ref.bin>\n", argv[0]);

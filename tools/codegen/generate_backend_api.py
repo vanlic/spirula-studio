@@ -30,7 +30,7 @@ MODULES = {
     "Rasterization.h": (
         ["kernels/raster/RasterizationFwd.cuh", "kernels/raster/RasterizationBwd.cuh",
          "kernels/raster/RasterizationEval3DFwd.cuh", "kernels/raster/RasterizationEval3DBwd.cuh",
-         "kernels/raster/RasterizationMomentsFwd.cuh"],
+         "kernels/raster/RasterizationMomentsFwd.cuh", "kernels/raster/LidarRaster.cuh"],
         "Tile-based rasterization forward/backward (2D and eval-3D/3DGUT).",
     ),
     "TileIntersect.h": (

@@ -1,7 +1,6 @@
 // Fused bilagrid TV optimizers, one 256-cell codec block per workgroup.
 // Cross-block TV reads can see partially updated neighbours, as on CUDA.
 // BgOptimParams exceeds the 128-byte push limit and goes through the params ring.
-// Spec constants: 0 = kQuantBits (0/4/8), 1 = kValueQuant (fp32/q16).
 
 #include "bilagrid_common.slang"
 #include "optim_quant.slang"
@@ -10,6 +9,8 @@
 const int kQuantBits = 0;
 [SpecializationConstant]
 const int kValueQuant = 0;
+[SpecializationConstant]
+const int kGridLayout = 0;
 
 struct BgOptimParams {
     float* grids;          // !kValueQuant
@@ -36,12 +37,22 @@ struct BgOptimParams {
 // Common front half: flat-index decode, sparse image gradient, inline TV
 // gradient. Returns (v, x) — the combined gradient and the current value.
 [ForceInline]
-void _bo_grad_and_value(BgOptimParams p, uint idx, bool inside, out float v,
-                        out float x) {
-    int cam = 0, ci = 0, l = 0, h = 0, w = 0;
+void _bo_grad_and_value(BgOptimParams p, uint block_id, uint tid, out uint idx,
+                        out bool inside, out float v, out float x) {
+    idx = block_id * 256 + tid;
+    inside = idx < p.total_cells;
+    if (kGridLayout == 2) {
+        uint spatial = uint(p.L * p.H * p.W);
+        uint channels = uint(p.C);
+        inside = block_id < uint(p.N_grids) * channels && tid < spatial;
+        idx = (block_id / channels * spatial + tid) * channels + block_id % channels;
+    }
+    if (kGridLayout == 1) {
+        p.C = 9; p.L = 8; p.H = 16; p.W = 16;
+    }
+    int cam = 0, l = 0, h = 0, w = 0;
     if (inside) {
-        uint t = idx;
-        ci = int(t % uint(p.C)); t /= uint(p.C);
+        uint t = idx / uint(p.C);
         w = int(t % uint(p.W)); t /= uint(p.W);
         h = int(t % uint(p.H)); t /= uint(p.H);
         l = int(t % uint(p.L)); t /= uint(p.L);
@@ -51,7 +62,7 @@ void _bo_grad_and_value(BgOptimParams p, uint idx, bool inside, out float v,
     float image_g = 0.0f;
     if (inside) {
         int per_slot = p.L * p.H * p.W * p.C;
-        int cell_off = (((l * p.H + h) * p.W + w) * p.C) + ci;
+        int cell_off = int(idx) - cam * per_slot;
         if (p.has_cam_indices == 0) {
             if (cam < p.C_batch)
                 image_g = p.image_grad[cam * per_slot + cell_off];
@@ -64,6 +75,7 @@ void _bo_grad_and_value(BgOptimParams p, uint idx, bool inside, out float v,
     }
 
     BgReader br = {p.grids, p.grids_q16, p.value_bounds};
+    x = inside ? bg_read(kValueQuant != 0, br, int(idx)) : 0.0f;
 
     float tv_g = 0.0f;
     if (inside && p.tv_weight > 0.0f) {
@@ -72,37 +84,27 @@ void _bo_grad_and_value(BgOptimParams p, uint idx, bool inside, out float v,
         float sy = s / float(p.L * (p.H - 1) * p.W);
         float sz = s / float((p.L - 1) * p.H * p.W);
 
-        int cam_base = cam * p.L * p.H * p.W * p.C;
-        int self_off = ((l * p.H + h) * p.W + w) * p.C + ci;
-        float val = bg_read(kValueQuant != 0, br, cam_base + self_off);
-
         int sx_step = p.C;
         int sy_step = p.W * p.C;
         int sz_step = p.H * p.W * p.C;
 
         if (w > 0)
-            tv_g += (val - bg_read(kValueQuant != 0, br,
-                                   cam_base + self_off - sx_step)) * sx;
+            tv_g += (x - bg_read(kValueQuant != 0, br, int(idx) - sx_step)) * sx;
         if (w < p.W - 1)
-            tv_g += (val - bg_read(kValueQuant != 0, br,
-                                   cam_base + self_off + sx_step)) * sx;
+            tv_g += (x - bg_read(kValueQuant != 0, br, int(idx) + sx_step)) * sx;
         if (h > 0)
-            tv_g += (val - bg_read(kValueQuant != 0, br,
-                                   cam_base + self_off - sy_step)) * sy;
+            tv_g += (x - bg_read(kValueQuant != 0, br, int(idx) - sy_step)) * sy;
         if (h < p.H - 1)
-            tv_g += (val - bg_read(kValueQuant != 0, br,
-                                   cam_base + self_off + sy_step)) * sy;
+            tv_g += (x - bg_read(kValueQuant != 0, br, int(idx) + sy_step)) * sy;
         if (l > 0)
-            tv_g += (val - bg_read(kValueQuant != 0, br,
-                                   cam_base + self_off - sz_step)) * sz;
+            tv_g += (x - bg_read(kValueQuant != 0, br, int(idx) - sz_step)) * sz;
         if (l < p.L - 1)
-            tv_g += (val - bg_read(kValueQuant != 0, br,
-                                   cam_base + self_off + sz_step)) * sz;
+            tv_g += (x - bg_read(kValueQuant != 0, br, int(idx) + sz_step)) * sz;
     }
 
     v = image_g * p.grad_scale + tv_g;
     if (!bg_finite(v)) v = 0.0f;
-    x = inside ? bg_read(kValueQuant != 0, br, int(idx)) : 0.0f;
+    if (kGridLayout == 2) DeviceMemoryBarrierWithGroupSync();
 }
 
 // Value writeback: fp32 direct store, or block-reduced 16-bit re-encode.
@@ -134,11 +136,10 @@ void bilagrid_tv_adam(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
     uint n_blocks = (p.total_cells + 255u) / 256u;
     bool blk_ok = block_id < n_blocks;
     uint blk_rd = min(block_id, n_blocks - 1u);
-    uint idx = block_id * 256 + tid;
-    bool inside = idx < p.total_cells;
-
+    uint idx;
+    bool inside;
     float v, x;
-    _bo_grad_and_value(p, idx, inside, v, x);
+    _bo_grad_and_value(p, block_id, tid, idx, inside, v, x);
 
     float step_f = float(p.adam_step);
     float inv_bc1 = 1.0f / (1.0f - pow(beta1, step_f));
@@ -201,11 +202,10 @@ void bilagrid_tv_adagrad(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
     uint n_blocks = (p.total_cells + 255u) / 256u;
     bool blk_ok = block_id < n_blocks;
     uint blk_rd = min(block_id, n_blocks - 1u);
-    uint idx = block_id * 256 + tid;
-    bool inside = idx < p.total_cells;
-
+    uint idx;
+    bool inside;
     float v, x;
-    _bo_grad_and_value(p, idx, inside, v, x);
+    _bo_grad_and_value(p, block_id, tid, idx, inside, v, x);
 
     float accum;
     if (kQuantBits != 0) {
@@ -222,6 +222,24 @@ void bilagrid_tv_adagrad(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
 
     accum += v * v;
     x -= p.lr * v / (sqrt(accum) + eps);
+    if (kValueQuant != 0 && kQuantBits == 8 && WaveGetLaneCount() >= 4) {
+        float log_v = inside ? qtlog_forward_v(accum) : 0.0f;
+        float4 mm = inside ? float4(x, x, log_v, log_v) : float4(1e30f, -1e30f, 1e30f, -1e30f);
+        mm = oq_block_reduce_mm4(mm, tid);
+        uint grid = inside ? qtensor_quantize_v<16>(x, mm.xy) : 0u;
+        uint acc = inside ? qtlog_quantize_log<8>(log_v, mm.zw) : 0u;
+        uint lane = WaveGetLaneIndex();
+        grid |= WaveReadLaneAt(grid, lane ^ 1u) << 16;
+        acc |= WaveReadLaneAt(acc, lane ^ 1u) << 8;
+        acc |= WaveReadLaneAt(acc, lane ^ 2u) << 16;
+        if (inside && (tid & 1u) == 0) p.grids_q16[idx >> 1] = grid;
+        if (inside && (tid & 3u) == 0) p.packed[idx >> 2] = acc;
+        if (tid == 0 && blk_ok) {
+            p.value_bounds[block_id] = mm.xy;
+            p.quant_bounds2[block_id] = mm.zw;
+        }
+        return;
+    }
     _bo_value_writeback(p, idx, tid, inside, block_id, x);
 
     if (kQuantBits != 0) {

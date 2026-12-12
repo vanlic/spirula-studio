@@ -40,6 +40,7 @@ int main(int argc, char** argv) {
     const bool chain = name.rfind("appearance:", 0) == 0;
     const bool ppisp = name.rfind("ppisp:", 0) == 0;
     const bool bt = name.rfind("ssim_bt", 0) == 0;
+    const bool masked = name.find("_masked") != std::string::npos;
     const bool quant = name.find("q16") != std::string::npos;
     if ((!grid && !chain && !ppisp && name.rfind("ssim", 0) != 0) || w < 2 || h < 2 || iters < 1)
         return 2;
@@ -72,6 +73,12 @@ int main(int argc, char** argv) {
     float* transmittance = upload(std::vector<float>(pixels, 0.5f));
     float* losses = upload(std::vector<float>((int)LossIndex::length));
     auto av = view(a, h, w, 3), bv = view(b, h, w, 3);
+    TorchTensorView mask{};
+    if (masked) {
+        std::vector<uint8_t> keep(pixels, 1);
+        for (size_t i = 0; i < pixels; ++i) keep[i] = i % w >= size_t(w / 3);
+        mask = {(uint64_t)upload(keep), 1u, {1, h, w, 1}};
+    }
     if (name.find("f16") != std::string::npos) {
         std::vector<uint16_t> half(3 * pixels);
         for (auto& x : half) x = (uint16_t)(((10 + rng() % 5) << 10) | (rng() & 0x3ff));
@@ -134,8 +141,8 @@ int main(int argc, char** argv) {
             backend::memset_async(map, 0, pixels * sizeof(float));
             compute_multi_scale_per_pixel_losses(1,
                 av, bv, {}, {}, {}, {}, {},
-                view(transmittance, h, w, 1), {}, {}, {}, {}, {}, {},
-                false, weights, 0.2f,
+                view(transmittance, h, w, 1), {}, {}, {}, {}, {}, mask,
+                masked, weights, 0.2f,
                 (int)(bt ? PerceptualLoss::SsimBlurTolerant : PerceptualLoss::Ssim),
                 0.f, view(losses, 1, 1, (int)LossIndex::length), needs, 1, {},
                 view(map, h, w, 1), (int)DensifyLossMapMode::SsimContrastStruct,

@@ -4,6 +4,12 @@
 
 #include "kernels/optim/OptimizerCommon.cuh"
 #include "kernels/optim/ScreenSizeHinge.cuh"
+#include "shaders/screen_layout.h"
+
+namespace SlangLidarProjection {
+#include "generated/set_namespace.cuh"
+#include "generated/primitive_3dgs.cuh"
+}
 
 namespace SlangLidarShape {
 #include "generated/set_namespace.cuh"
@@ -91,7 +97,7 @@ __device__ inline float4 _optim_block_reduce_minmax_f4(float4 mm) {
 
 
 template<bool use_scale_agnostic_mean, bool zero_grad, bool non_sh_quant,
-         bool color_trust_linear>
+         bool color_trust_linear, bool project_lidar = false>
 __global__ void fused_optim_3dgs_geometry_kernel(
     float3* __restrict__ means,
     float3* __restrict__ v_means,
@@ -146,7 +152,7 @@ __global__ void fused_optim_3dgs_geometry_kernel(
     const GradQuantBuffers gq, ProjectiveDepthOptim depth,
     const int32_t scalar_step,
     const int32_t* __restrict__ steps,
-    const int64_t numel, bool lidar_shape_bias
+    const int64_t numel, LidarOptim lidar
 ) {
     static constexpr float eps = 1e-15f;
     static constexpr float beta1 = 0.9f;
@@ -156,7 +162,7 @@ __global__ void fused_optim_3dgs_geometry_kernel(
 
     const int64_t idx = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
     bool inside = (idx < numel);
-    const bool update_dc = non_sh_quant && non_sh.features_dc_packed != nullptr;
+    const bool update_dc = !project_lidar && non_sh_quant && non_sh.features_dc_packed != nullptr;
 
     [[maybe_unused]] float3 nq_g1_scale = make_float3(0.f), nq_g2_scale = make_float3(0.f);
     [[maybe_unused]] float4 nq_g1_quat  = make_float4(0.f), nq_g2_quat  = make_float4(0.f);
@@ -184,35 +190,53 @@ __global__ void fused_optim_3dgs_geometry_kernel(
         float3 scale = scales[idx];
         float4 quat = normalize(quats[idx]);
         float opac = opacities[idx];
-        const bool bias_shape = lidar_shape_bias && radii != nullptr && radii[idx] > 0.0f;
+        const bool bias_shape = lidar.shape_bias && radii != nullptr && radii[idx] > 0.0f;
 
-        // load gradient, with regularization
-        static constexpr int kNumPerSplatLosses = 5;
-        FixedArray<float, kNumPerSplatLosses> v_losses = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
         float3 v_scale = make_float3(0.0f);
         float4 v_quat = make_float4(0.0f);
         float v_opac = 0.0f;
-        SlangPerSplatLosses::per_splat_losses_bwd(
-            scale, opac, quat, v_losses,
-            &v_scale, &v_opac, &v_quat,
-            mcmc_opacity_reg_weight,
-            mcmc_scale_reg_weight,
-            max_gauss_ratio,
-            scale_regularization_weight,
-            erank_reg_weight,
-            erank_reg_weight_s3,
-            quat_norm_reg_weight,
-            surfel
-        );
-        // Data gradient: decode from the block-wise quantized grad buffer when
-        // present (3dgs/mip), else read the fp32 v_* buffer (3dgut geom / off).
-        float3 gd_scale; float4 gd_quat; float gd_opac;
-        if (gq.scales_packed) { float _v[3]; gradq::Codec<16>::decode(gq.scales_packed, (int64_t)3*idx, 3, gq.scales_bounds[blockIdx.x], _v); gd_scale = make_float3(_v[0], _v[1], _v[2]); }
-        else                  { gd_scale = v_scales[idx]; }
-        if (gq.quats_packed)  { float _v[4]; gradq::Codec<16>::decode(gq.quats_packed,  (int64_t)4*idx, 4, gq.quats_bounds[blockIdx.x],  _v); gd_quat  = make_float4(_v[0], _v[1], _v[2], _v[3]); }
-        else                  { gd_quat = v_quats[idx]; }
-        if (gq.opac_packed)   { float _v[1]; gradq::Codec<16>::decode(gq.opac_packed,   (int64_t)1*idx, 1, gq.opac_bounds[blockIdx.x],   _v); gd_opac  = _v[0]; }
-        else                  { gd_opac = v_opacities[idx]; }
+        if constexpr (!project_lidar) {
+            FixedArray<float, 5> v_losses = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+            SlangPerSplatLosses::per_splat_losses_bwd(
+                scale, opac, quat, v_losses, &v_scale, &v_opac, &v_quat,
+                mcmc_opacity_reg_weight, mcmc_scale_reg_weight, max_gauss_ratio,
+                scale_regularization_weight, erank_reg_weight, erank_reg_weight_s3,
+                quat_norm_reg_weight, surfel);
+        }
+        float3 gd_scale{}, gd_mean{};
+        float4 gd_quat{};
+        float gd_opac = 0;
+        if constexpr (project_lidar) {
+            int row = lidar.rows[idx];
+            if (row) {
+                const float* v = lidar.screen + (row - 1) * SCR2_STRIDE;
+                const float* m = lidar.viewmat;
+                float3x3 R = {m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]};
+                float4 intr = *lidar.intrinsics;
+                float3x3 v_R{};
+                float3 v_t{};
+                SlangLidarProjection::projection_3dgs_persp_none_vjp(
+                    lidar.antialiased, means[idx], quats[idx], scale, opac,
+                    R, make_float3(m[3], m[7], m[11]), intr.x, intr.y, intr.z, intr.w,
+                    FixedArray<float, 1>{}, lidar.size, lidar.size,
+                    make_float2(v[SCR2_XY], v[SCR2_XY + 1]), v[SCR2_DEPTH],
+                    make_float3(v[SCR2_CONIC], v[SCR2_CONIC + 1], v[SCR2_CONIC + 2]), v[SCR2_OPAC],
+                    &gd_mean, &gd_quat, &gd_scale, &gd_opac, &v_R, &v_t);
+                // Match the finite-value filter on world-gradient atomic stores.
+                auto finite = [](float x) { return isfinite(x) ? x : 0.0f; };
+                gd_mean = make_float3(finite(gd_mean.x), finite(gd_mean.y), finite(gd_mean.z));
+                gd_scale = make_float3(finite(gd_scale.x), finite(gd_scale.y), finite(gd_scale.z));
+                gd_quat = make_float4(finite(gd_quat.x), finite(gd_quat.y), finite(gd_quat.z), finite(gd_quat.w));
+                gd_opac = finite(gd_opac);
+            }
+        } else {
+            if (gq.scales_packed) { float _v[3]; gradq::Codec<16>::decode(gq.scales_packed, (int64_t)3*idx, 3, gq.scales_bounds[blockIdx.x], _v); gd_scale = make_float3(_v[0], _v[1], _v[2]); }
+            else                  { gd_scale = v_scales[idx]; }
+            if (gq.quats_packed)  { float _v[4]; gradq::Codec<16>::decode(gq.quats_packed,  (int64_t)4*idx, 4, gq.quats_bounds[blockIdx.x],  _v); gd_quat  = make_float4(_v[0], _v[1], _v[2], _v[3]); }
+            else                  { gd_quat = v_quats[idx]; }
+            if (gq.opac_packed)   { float _v[1]; gradq::Codec<16>::decode(gq.opac_packed,   (int64_t)1*idx, 1, gq.opac_bounds[blockIdx.x],   _v); gd_opac  = _v[0]; }
+            else                  { gd_opac = v_opacities[idx]; }
+        }
         const bool rendered = gd_opac != 0.0f;
         if (visit.counters != nullptr)
             visit.counters[idx] = visit_step(visit.counters[idx], rendered);
@@ -240,7 +264,7 @@ __global__ void fused_optim_3dgs_geometry_kernel(
             g1_scale = g1_scales[idx];
             g2_scale = g2_scales[idx];
         }
-        if (radii != nullptr && regularize)
+        if (!project_lidar && radii != nullptr && regularize)
             v_scale += screen_size_hinge_grad(
                 radii[idx], max_screen_size, max_screen_size_penalty, scale,
                 sqrtf(g2_scale * inv_bias_correction2) + eps);
@@ -309,16 +333,17 @@ __global__ void fused_optim_3dgs_geometry_kernel(
 
         // update means (scale agnostic)
         float3 mean = means[idx];
-        float3 gd_mean;
-        if (gq.means_packed) { float _v[3]; gradq::Codec<16>::decode(gq.means_packed, (int64_t)3*idx, 3, gq.means_bounds[blockIdx.x], _v); gd_mean = make_float3(_v[0], _v[1], _v[2]); }
-        else                 { gd_mean = v_means[idx]; }
+        if constexpr (!project_lidar) {
+            if (gq.means_packed) { float _v[3]; gradq::Codec<16>::decode(gq.means_packed, (int64_t)3*idx, 3, gq.means_bounds[blockIdx.x], _v); gd_mean = make_float3(_v[0], _v[1], _v[2]); }
+            else                 { gd_mean = v_means[idx]; }
+        }
         float3 v_mean = grad_scale * gd_mean;
         if constexpr (zero_grad)
             if (!gq.means_packed) v_means[idx] = make_float3(0.0f);
         float4 projective_state = make_float4(0.0f);
         float3 projective_anchor = make_float3(0.0f), projective_camera = make_float3(0.0f);
         float projective_gradient = 0;
-        bool projective_active = depth.states && radii[idx] > 0
+        bool projective_active = !project_lidar && depth.states && radii[idx] > 0
             && dot(v_mean,v_mean)+dot(gd_scale,gd_scale) > 0;
         if (projective_active) {
             projective_state = depth.states[idx];
@@ -333,7 +358,7 @@ __global__ void fused_optim_3dgs_geometry_kernel(
             }
         }
         // Batch scaling leaves the relative densification scores unchanged.
-        if (densify_score != nullptr) {
+        if (!project_lidar && densify_score != nullptr) {
             float s_max = fmaxf(fmaxf(scale.x, scale.y), scale.z);
             densify_score[idx] = expf(s_max) * sqrtf(dot(v_mean, v_mean));
         }
@@ -492,14 +517,11 @@ void fused_optim_3dgs_geometry(
     GradQuantBuffers gq, ProjectiveDepthOptim depth,
     int32_t step, DeviceVector<int32_t> per_splat_steps,
     float grad_scale, bool zero_grad, DeviceVector<float> auxiliary_opacities,
-    bool lidar_shape_bias
+    LidarOptim lidar
 ) {
     if (num_splats == 0)
         return;
 
-    // Dispatch over (use_scale_agnostic_mean, zero_grad, non_sh_quant,
-    // color_trust_linear). Colour trust only reaches the features_dc update,
-    // which only runs under non-SH quant, so 12 kernels rather than 16.
     using KFn = void(*)(
         float3*, float3*, float3*, float3*,
         float4*, float4*, float4*, float4*,
@@ -516,7 +538,7 @@ void fused_optim_3dgs_geometry(
         const NonShQuantState,
         const SplatVisitState,
         const GradQuantBuffers, ProjectiveDepthOptim,
-        const int32_t, const int32_t*, const int64_t, bool);
+        const int32_t, const int32_t*, const int64_t, LidarOptim);
     KFn kfn = nullptr;
     const bool nq = non_sh.enabled;
     const bool ct = nq && color_trust.enabled;
@@ -524,7 +546,15 @@ void fused_optim_3dgs_geometry(
         kfn = ct ? fused_optim_3dgs_geometry_kernel<SAM, ZG, true,  true> \
              : nq ? fused_optim_3dgs_geometry_kernel<SAM, ZG, true,  false> \
                   : fused_optim_3dgs_geometry_kernel<SAM, ZG, false, false>
-    if (use_scale_agnostic_mean) {
+    if (lidar.rows) {
+        if (use_scale_agnostic_mean || zero_grad || non_sh.features_dc_packed ||
+            depth.states || densify_score.data_ptr() || max_screen_size_penalty ||
+            scale_regularization_weight || mcmc_opacity_reg_weight || mcmc_scale_reg_weight ||
+            erank_reg_weight || erank_reg_weight_s3 || quat_norm_reg_weight)
+            throw std::invalid_argument("Fused LiDAR projection requires a geometry-only step");
+        kfn = nq ? fused_optim_3dgs_geometry_kernel<false, false, true, false, true>
+                 : fused_optim_3dgs_geometry_kernel<false, false, false, false, true>;
+    } else if (use_scale_agnostic_mean) {
         if (zero_grad) _PICK_GEO(true,  true);
         else           _PICK_GEO(true,  false);
     } else {
@@ -557,7 +587,7 @@ void fused_optim_3dgs_geometry(
         non_sh,
         visit,
         gq, depth,
-        step, per_splat_steps.data_ptr(), num_splats, lidar_shape_bias
+        step, per_splat_steps.data_ptr(), num_splats, lidar
     );
     CHECK_DEVICE_ERROR(cudaGetLastError());
 }

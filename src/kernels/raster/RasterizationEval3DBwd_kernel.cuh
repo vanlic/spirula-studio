@@ -13,6 +13,7 @@
 
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <type_traits>
 
 #include <cooperative_groups.h>
 namespace cg = cooperative_groups;
@@ -57,7 +58,8 @@ template <
     bool output_viewmat_grad,
 #endif
     DensifyAccumMode accum_mode,
-    bool output_median
+    bool output_median,
+    bool rgb_only
 >
 #if IS_EVAL3D
 __global__ void rasterize_to_pixels_eval3d_bwd_kernel(
@@ -125,6 +127,12 @@ __global__ void rasterize_to_pixels_bwd_kernel(
     uint32_t thread_id = block.thread_rank();
 
     tile_offsets += image_id * tile_height * tile_width;
+    const int32_t range_start = tile_offsets[tile_id];
+    const int32_t range_end =
+        (image_id == I - 1) && (tile_id == tile_width * tile_height - 1)
+            ? n_isects
+            : tile_offsets[tile_id + 1];
+    if (range_start == range_end) return;
     render_Ts += image_id * image_height * image_width;
     last_ids += image_id * image_height * image_width;
     v_render_Ts += image_id * image_height * image_width;
@@ -151,10 +159,8 @@ __global__ void rasterize_to_pixels_bwd_kernel(
 #else
     __shared__ int32_t pix_bin_final[BLOCK_SIZE];
 #endif
-    // Shared color/distortion state stored in the compile-time-sized form so an
-    // RGB_D primitive doesn't reserve the unused normal channel (less shared
-    // memory -> higher occupancy). Implicitly converts to/from RenderOutput.
-    using ROStore = RenderOutputStore<SplatPrimitive::pixelType>;
+    constexpr auto channels = rgb_only ? RenderOutputType::RGB : SplatPrimitive::pixelType;
+    using ROStore = RenderOutputStore<channels>;
     __shared__ float2 pix_Ts_with_grad[BLOCK_SIZE];
     __shared__ ROStore v_pix_colors[BLOCK_SIZE];
 
@@ -223,7 +229,7 @@ __global__ void rasterize_to_pixels_bwd_kernel(
         float render_Ts_local = (inside ? render_Ts[pix_id_global] : 0.0f);
         float v_render_Ts_local = (inside ? v_render_Ts[pix_id_global] : 0.0f);
         RenderOutput v_render_output_local = (inside ?
-            v_render_output_buffer.load<SplatPrimitive::pixelType>(pix_id_image_global)
+            v_render_output_buffer.load<channels>(pix_id_image_global)
              : RenderOutput::zero());
     #if IS_EVAL3D
         // The stored normal is camera space (see the forward); the splats' are world.
@@ -231,7 +237,7 @@ __global__ void rasterize_to_pixels_bwd_kernel(
             v_render_output_local.normal =
                 SlangProjectionUtils::transform_ray_d(R, v_render_output_local.normal);
     #endif
-        if constexpr (RenderOutput::has_depth(SplatPrimitive::pixelType)) {
+        if constexpr (RenderOutput::has_depth(channels)) {
             float inv_alpha = 1.0f / fmaxf(1.0f - render_Ts_local, 1e-10f);  // 1/W
             float exp_depth = (inside && render_output_buffer.depths) ?
                 render_output_buffer.depths[pix_id_image_global] : 0.0f;
@@ -317,14 +323,6 @@ __global__ void rasterize_to_pixels_bwd_kernel(
     bin_max = cg::reduce(warp, bin_max, cg::greater<int32_t>());
     block.sync();
 
-    // threads fist load splats, then swept through pixels
-    // do this in batches
-
-    int32_t range_start = tile_offsets[tile_id];
-    int32_t range_end =
-        (image_id == I - 1) && (tile_id == tile_width * tile_height - 1)
-            ? n_isects
-            : tile_offsets[tile_id + 1];
     uint SPLAT_BATCH_SIZE = SPLAT_BATCH_SIZE_CONST;
     if (SPLAT_BATCH_SIZE_CONST > WARP_SIZE) {
         SPLAT_BATCH_SIZE = (uint)sqrtf((float)(range_end - range_start) * (float)BLOCK_SIZE);
@@ -368,9 +366,11 @@ __global__ void rasterize_to_pixels_bwd_kernel(
             if (c_opac > ALPHA_THRESHOLD) {
                 float kk = 0.5f / kernel_reach(c_opac, IS_EVAL3D ? 0.f : kernel_cut);
                 float3 inv_cov = { c_conic.x*kk, c_conic.y*kk, c_conic.z*kk };
+                // The 2D conic is sampled at pixel centers. Leave 0.01 px for rounding.
+                constexpr float inset = IS_EVAL3D ? 0.0f : 0.49f;
                 ok = ellipse_box_overlap_test(inv_cov,
-                    cull_bx0 - c_ex, cull_bx0 + TILE_SIZE_DX - c_ex,
-                    cull_by0 - c_ey, cull_by0 + TILE_SIZE_DY - c_ey);
+                    cull_bx0 + inset - c_ex, cull_bx0 + (TILE_SIZE_DX - inset) - c_ex,
+                    cull_by0 + inset - c_ey, cull_by0 + (TILE_SIZE_DY - inset) - c_ey);
             }
         }
         uint32_t bal = __ballot_sync(~0u, ok);
@@ -504,32 +504,14 @@ __global__ void rasterize_to_pixels_bwd_kernel(
                 }
             }
 
-            // The depth channel was accumulated in log space (c = ln z) when
-            // depth distortion is active, so the accumulation-related gradients
-            // (alpha, T0, distortion) use `acc` (depth -> ln z); rgb/normal are
-            // unchanged (acc == color there). The resulting per-splat depth color
-            // gradient is converted from d/d(ln z) to d/dz via 1/z afterwards.
             RenderOutput acc = color;
             if constexpr (dist_has_depth(dist_type))
                 acc.depth = __logf(fmaxf(color.depth, DEPTH_DIST_EPS));
 
-            // gradient to alpha:
-            // \frac{dL}{d\alpha_{i}}
-            // = \frac{dL}{dc_{1}}\frac{dc_{1}}{d\alpha_{i}}+\frac{dL}{dT_{1}}\frac{dT_{1}}{d\alpha_{i}}
-            // = T_{0}\frac{dL}{dc_{1}}c_{i}-\frac{dL}{dT_{1}}T_{0}
-            float v_alpha = T0 * acc.dot(v_c) -v_T1 * T0;
-
-            // gradient to color:
-            // \frac{dL}{dc_{i}}
-            // = \frac{dL}{dc_{1}}\frac{dc_{1}}{dc_{i}}
-            // = \alpha_{i}T_{0}\frac{dL}{dc_{1}}
-            RenderOutput v_color = v_c * (alpha * T0);  // depth: dL/d(ln z) so far
-
-            // update pixel gradient:
-            // \frac{dL}{dT_{0}}
-            // = \frac{dL}{dc_{1}}\frac{dc_{1}}{dT_{0}}+\frac{dL}{dT_{1}}\frac{dT_{1}}{dT_{0}}
-            // = \alpha_{i}\frac{dL}{dc_{1}}c_{i}+\frac{dL}{dT_{1}}\left(1-\alpha_{i}\right)
-            float v_T0 = alpha * acc.dot(v_c) + v_T1 * (1.0f - alpha);
+            const float v_weight = rgb_only ? dot(acc.rgb, v_c.rgb) : acc.dot(v_c);
+            float v_alpha = T0 * v_weight - v_T1 * T0;
+            RenderOutput v_color = v_c * (alpha * T0);
+            float v_T0 = alpha * v_weight + v_T1 * (1.0f - alpha);
 
             // distortion (closed form D = W*S - C^2)
             // C = sum_j w_j c_j, S = sum_j w_j c_j^2 (totals, held constant),
@@ -753,6 +735,7 @@ void rasterize_to_pixels_bwd_kernel_wrapper(
         (tile_width << macro_log2) * (TILE_SIZE_X / TILE_SIZE_DX)
     };
 
+    auto launch = [&](auto rgb_only) {
 #if IS_EVAL3D
     rasterize_to_pixels_eval3d_bwd_kernel<
 #else
@@ -767,7 +750,7 @@ void rasterize_to_pixels_bwd_kernel_wrapper(
         output_viewmat_grad,
     #endif
         accum_mode,
-        output_median
+        output_median, decltype(rgb_only)::value
     ><<<grid, threads, 0, stream>>>(
         I, N, n_isects,
         gaussian_ids, splat_wbuffer, splat_sbuffer,
@@ -792,5 +775,9 @@ void rasterize_to_pixels_bwd_kernel_wrapper(
         , v_viewmats
     #endif
     );
-
+    };
+    if constexpr (!IS_EVAL3D && !dist_any(dist_type) && !output_median) {
+        if (!v_render_output_buffer.depths) return launch(std::true_type{});
+    }
+    launch(std::false_type{});
 }

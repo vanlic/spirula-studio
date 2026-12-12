@@ -202,7 +202,7 @@ __global__ void fused_adam_with_steps_8bit_kernel(
     const int64_t idx = (int64_t)blockIdx.x * BLOCK_SIZE + (int64_t)threadIdx.x;
     bool inside = (idx < numel);
 
-    float step = (float)(steps ? steps[idx / stride] : scalar_step);
+    float step = (float)(steps ? steps[min(idx, numel - 1) / stride] : scalar_step);
     float inv_bias_correction1 = 1.0f / (1.0f - powf(beta1, step));
     float inv_bias_correction2 = 1.0f / (1.0f - powf(beta2, step));
 
@@ -336,23 +336,7 @@ void fused_adam_step_quantized(
 }
 
 
-// ================
-// Doubly-quantized fused Adam for SH features (non-FPBO).
-// Quantizes BOTH the optimizer state (g1, g2) AND the parameter value (sh
-// coeffs) against per-CELL-block (256 cells per block) min/max bounds:
-//
-//   * Optimizer state -- QuantizedAdamState<OPTIM_BITS, 256> in (u, sqrt_g2)
-//     basis, one float4 bound per block (u_min, u_max, sqrt_g2_min, sqrt_g2_max).
-//   * Parameter value -- QuantizedTensor<VALUE_BITS, 256>, one float2 bound
-//     per block (v_min, v_max).
-//
-// FPBO already handles this combo per-splat-block; this kernel mirrors the
-// math but indexes per-cell-block, matching the existing non-FPBO Adam
-// kernel's launch geometry. Used by engine_optim_step when sh_value_bits != 32
-// and use_fused_proj_bwd_optim is off (no fp32 features_sh exists then;
-// the packed buffer IS the canonical storage).
-// ================
-
+// Both SH bounds are per block of cells. FPBO groups them by splat instead.
 template<int BLOCK_SIZE, int OPTIM_BITS, int VALUE_BITS, bool zero_grad,
          bool color_trust_linear>
 __global__ void fused_adam_with_steps_qq_kernel(
@@ -385,13 +369,10 @@ __global__ void fused_adam_with_steps_qq_kernel(
     const int64_t idx = (int64_t)blockIdx.x * BLOCK_SIZE + (int64_t)threadIdx.x;
     bool inside = (idx < numel);
 
-    float step = (float)(steps ? steps[idx / stride] : scalar_step);
+    float step = (float)(steps ? steps[min(idx, numel - 1) / stride] : scalar_step);
     float inv_bias_correction1 = 1.0f / (1.0f - powf(beta1, step));
     float inv_bias_correction2 = 1.0f / (1.0f - powf(beta2, step));
 
-    // Decode old value from packed bytes against the block's old bound. Skip
-    // the load for out-of-range threads (they pass sentinels through the
-    // reduction so the bound only reflects inside threads' values).
     float2 value_mm_old = inside ? value_bounds[blockIdx.x] : float2{0.f, 0.f};
     float x = inside ? QValue::decode_v(value_packed, idx, value_mm_old) : 0.0f;
 

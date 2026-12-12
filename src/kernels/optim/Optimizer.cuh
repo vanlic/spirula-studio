@@ -8,6 +8,16 @@
 #include "core/SplatVisitState.h"
 #include "kernels/projection/ProjectionBwdQuantGrad.cuh"   // GradQuantBuffers
 
+struct LidarOptim {
+    bool shape_bias;
+    bool antialiased;
+    const int32_t* rows;
+    const float* screen;
+    const float* viewmat;
+    const float4* intrinsics;
+    int size;
+};
+
 
 /* == AUTO HEADER GENERATOR - DO NOT EDIT THIS LINE OR ANYTHING BELOW THIS LINE == */
 
@@ -147,7 +157,7 @@ void fused_optim_3dgs_geometry(
     GradQuantBuffers gq, ProjectiveDepthOptim depth,
     int32_t step, DeviceVector<int32_t> per_splat_steps,
     float grad_scale, bool zero_grad, DeviceVector<float> auxiliary_opacities,
-    bool lidar_shape_bias
+    LidarOptim lidar
 );
 
 

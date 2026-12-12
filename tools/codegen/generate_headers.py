@@ -109,6 +109,7 @@ HEADER_SOURCES = dict([
     _fam("kernels/projection", "ProjectionBwdQuantGrad", "ProjectionBwdQuantGrad.cu"),
     _fam("kernels/projection", "ProjectionPackedFwd", "ProjectionPackedFwd.cu"),
 
+    _fam("kernels/raster", "LidarRaster", "LidarRaster.cu"),
     _fam("kernels/raster", "RasterizationFwd", "RasterizationFwd.cu"),
     _fam("kernels/raster", "RasterizationBwd", "RasterizationBwd.cu"),
     _fam("kernels/raster", "RasterizationEval3DFwd", "RasterizationEval3DFwd.cu"),

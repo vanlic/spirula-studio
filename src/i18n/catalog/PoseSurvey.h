@@ -81,6 +81,20 @@ SS_MSG(capture_mask_lcc,
     EN("LCC"), JA("LCC"), ZH_HANS("LCC"), ZH_HANT("LCC"), KO("LCC"), DE("LCC"),
     FR("LCC"), ES("LCC"), PT("LCC"), IT("LCC"), NL("LCC"), RU("LCC"), TR("LCC"));
 
+SS_MSG(capture_progressive_default,
+    EN("Use settings (on by default)"), JA("設定に従う（既定はオン）"),
+    ZH_HANS("按配置（默认开启）"), ZH_HANT("依設定（預設開啟）"),
+    KO("설정 사용(기본 켜짐)"), DE("Laut Einstellungen (Standard an)"),
+    FR("Selon les réglages (activé par défaut)"), ES("Según los ajustes (activada por defecto)"),
+    PT("Conforme a configuração (ativada por padrão)"), IT("Come da impostazioni (attiva di default)"),
+    NL("Volgens instellingen (standaard aan)"), RU("По настройкам (по умолчанию вкл.)"),
+    TR("Ayarlara göre (varsayılan açık)"));
+
+SS_MSG(capture_progressive_on,
+    EN("On"), JA("オン"), ZH_HANS("开启"), ZH_HANT("開啟"), KO("켜기"),
+    DE("An"), FR("Activé"), ES("Activada"), PT("Ativada"), IT("Attiva"),
+    NL("Aan"), RU("Вкл."), TR("Açık"));
+
 SS_MSG(capture_start,
     EN("Start reconstruction"),
     JA("再構築を開始"),

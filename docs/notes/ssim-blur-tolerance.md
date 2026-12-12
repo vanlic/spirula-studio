@@ -56,6 +56,13 @@ where plain SSIM fits: 30 KB at a 16x16 tile, 47.7 KB at 24x24. Vulkan takes
 24 where the device has the shared memory, as for plain SSIM; CUDA stays at
 16, where 24 needed 198 registers and ran 10% slower.
 
+Both backends skip the window passes if the image mask excludes every
+in-bounds output in a tile. Those centers each score one and contribute
+zero to the loss map and image gradient. The kernel clears their blurred
+gradients because the adjoint reads across tile boundaries. A partially
+covered tile still uses the full halo. Run `image_loss_bench
+ssim_bt_f16_u8_masked` for a mask covering one third of the image.
+
 Vulkan unrolls both forward passes and adjoint branches, retaining their
 window arithmetic and shared overlays. Its 24x24 tile uses 512 threads when
 the device's workgroup and pinned-subgroup limits support it, reducing the

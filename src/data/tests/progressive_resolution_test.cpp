@@ -125,8 +125,8 @@ void data_manager(const std::string& image, CacheMode mode, const char* name) {
     };
     const std::string tag = std::string(name) + ": ";
     if (mode == CacheMode::DISK) {
-        // Decode workers publish steps as they finish, so steps arrive out of order
-        // by up to the pipeline's depth (ready, queued and decoding: ~30 here).
+        // Other workers can finish arbitrarily many tiny images during the first cache write.
+        cfg.workers_rgb = 1;
         auto dm = make(0);
         int halves = 0, fulls = 0;
         bool shapes = true;
@@ -147,13 +147,9 @@ void data_manager(const std::string& image, CacheMode mode, const char* name) {
         check(dscache::usable_size(cached, 4, 4), tag + "progressive level persisted on disk");
         {
             auto again = make(0);
-            bool reused = false;
-            for (int k = 0; k < 64; ++k) {
-                const auto& b = *again->next_train_step().subs[0];
-                if (b.resolution_divisor == 2)
-                    reused = b.rgb_buffer[3] == 50 && b.width == 4;
-            }
-            check(reused, tag + "warm cache retains area-filtered pixels");
+            const auto& b = *again->next_train_step().subs[0];
+            check(b.resolution_divisor == 2 && b.width == 4 && b.rgb_buffer[3] == 50,
+                  tag + "warm cache retains area-filtered pixels");
         }
         auto resumed = make(1);
         bool all_full = true;

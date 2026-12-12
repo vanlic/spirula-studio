@@ -1344,6 +1344,7 @@ float _bt_ssim(float mu1, float mu2, float s11, float s22, float s12,
 
 groupshared float _bt_sm[2 * BT_L * BT_L + 5 * BT_L * BT_S];   // 7272 / 11352
 groupshared float _bt_map[BT_T * BT_T];
+groupshared uint _bt_active;
 
 [ForceInline]
 void _bt_backward<let THREADS : int>(uint3 wg, uint tid, BtParams p) {
@@ -1355,6 +1356,34 @@ void _bt_backward<let THREADS : int>(uint3 wg, uint tid, BtParams p) {
     const uint fmt2 = (uint(kSsimFmts) >> 2) & 3u;
     const bool lm_active = kSsimMode != 0 && (p.flags & kSsimHasLossMap) != 0;
     const bool has_cov = (p.flags & kSsimHasCov) != 0;
+    if ((p.flags & kSsimHasMask) != 0) {
+        if (tid == 0) _bt_active = 0;
+        GroupMemoryBarrierWithGroupSync();
+        bool keep = false;
+        for (int i = int(tid); i < BT_T * BT_T; i += THREADS) {
+            int x = sx0 + i % BT_T, y = sy0 + i / BT_T;
+            if (x < p.W && y < p.H && _fs_mask_at(p.masks, p.Bm, p.Hm, p.Wm, p.H, p.W, b, y, x))
+                keep = true;
+        }
+        if (WaveActiveAnyTrue(keep) && WaveIsFirstLane()) InterlockedOr(_bt_active, 1u);
+        GroupMemoryBarrierWithGroupSync();
+        if (_bt_active == 0) {
+            // Masked centers score one. The blur adjoint still reads every output.
+            if ((p.flags & kSsimWriteGrad) != 0) {
+                for (int i = int(tid); i < BT_T * BT_T; i += THREADS) {
+                    int x = sx0 + i % BT_T, y = sy0 + i / BT_T;
+                    if (x >= p.W || y >= p.H) continue;
+                    int o = ((b * p.H + y) * p.W + x) * 3;
+                    p.g_blur[o] = p.g_blur[o+1] = p.g_blur[o+2] = 0.0f;
+                }
+            }
+            if (tid == 0 && (p.flags & kSsimHasVal) != 0) {
+                int count = min(BT_T, p.W - sx0) * min(BT_T, p.H - sy0);
+                atomic_add_f32(p.val, float(count) / (float(p.B) * p.H * p.W));
+            }
+            return;
+        }
+    }
     const float grad = p.dL_dmap / (3.0f * float(p.B) * float(p.W) * float(p.H));
     const int XC = 2 * BT_L * BT_L;     // window sums [BT_L][BT_S][5]
     // Unblurred adjoints overwrite the tile in pass 1 (its window loop reads

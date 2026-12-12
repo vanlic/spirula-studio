@@ -212,8 +212,10 @@ std::tuple<
                                    md ? 1u : 0u, (uint32_t)accum_mode,
                                    0u,           packed ? 1u : 0u,
                                    mw ? 1u : 0u};
+        const bool rgb_only = spec_dist == 0 && !md && !std::get<1>(v_render_outputs).data_ptr();
         vkk::dispatch_ring_budgeted(
-            "rasterize_bwd.rasterize_bwd_2d", spec, I,
+            rgb_only ? "rasterize_bwd_nodepth.rasterize_bwd_2d_nodepth"
+                     : "rasterize_bwd.rasterize_bwd_2d", spec, I,
             tile_height << macro_log2, tile_width << macro_log2, &p,
             sizeof(p),
             vkk::raster_work(n_isects, macro_log2, I, image_width,

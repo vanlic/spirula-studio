@@ -2,10 +2,13 @@
 #include "engine/EngineState.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <limits>
+#include <random>
 #include <stdexcept>
 
 namespace {
@@ -80,8 +83,10 @@ struct LidarSnapshot {
     int64_t intersections = 0;
 };
 
-void check(bool fused, bool quantized, LidarSnapshot* snapshot = nullptr) {
+void check(bool fused, bool quantized, LidarSnapshot* snapshot = nullptr, int tile = 0,
+           bool track = false, bool packed = true) {
     engine_reset();
+    engine_set_bin_tile_size(tile);
     LidarTrainingView lidar;
     lidar.viewmat = {{{1,0,0,0}, {0,1,0,0}, {0,0,1,0}, {0,0,0,1}}};
     lidar.frame_points = count;
@@ -94,6 +99,12 @@ void check(bool fused, bool quantized, LidarSnapshot* snapshot = nullptr) {
         float x = (i % 17 - 8) * 0.06f;
         float y = (i / 17 - 7) * 0.06f;
         float z = 2.0f + (i % 4) * 0.14f;
+        if (snapshot && i < 72) {
+            z = 1.0f + 0.01f * i;
+            x = (i < 68 ? -7.5f : 7.5f) * z / lidar.focal;
+            y = -7.5f * z / lidar.focal;
+            opacity[i] = i < 68 ? -2.0f : 10.0f;
+        }
         means[i] = make_float3(x, y, z);
         lidar.samples.push_back({lidar.size * 0.5f + lidar.focal * x / z,
                                  lidar.size * 0.5f + lidar.focal * y / z, z + 0.35f});
@@ -130,9 +141,23 @@ void check(bool fused, bool quantized, LidarSnapshot* snapshot = nullptr) {
     };
 
     if (snapshot) {
-        lidar.samples = {{128.0f, 128.0f, 2.8f}, {0.1f, 255.9f, 3.0f}};
+        lidar.samples = {{128.0f, 128.0f, 2.8f}, {0.1f, 255.9f, 3.0f},
+                         {127.8f, 128.2f, 2.9f}, {255.8f, 255.9f, 3.0f},
+                         {136.2f, 120.1f, 2.7f}, {128.0f, 128.0f, 2.8f},
+                         {120.5f, 120.5f, 1.6f}, {135.5f, 120.5f, 1.9f}};
+        if (track) {
+            lidar.viewmat = {{{0,-1,0,0.04f}, {1,0,0,-0.03f}, {0,0,1,0.1f}, {0,0,0,1}}};
+            auto& mw = engine().max_weight;
+            mw.value.resize(PoolSlot::EngMaxWeight, count);
+            mw.value.zero();
+            mw.step_scale = 1.25f;
+        }
         auto& output = snapshot->loss_and_moments;
-        output.push_back(engine_train_lidar_view(lidar, 0.25f, 0, "3dgs", true, cfg));
+        output.push_back(engine_train_lidar_view(lidar, 0.25f, 0, packed ? "3dgs" : "mip", packed, cfg));
+        require(!engine().fwd.lidar_pixels.size(), "LiDAR pixels leaked to next render");
+        require(engine().bin_tile_request == tile, "LiDAR changed the photo tile setting");
+        require(bin_tile_x(engine().fwd.macro_log2) == (tile ? tile : 8),
+                "Unexpected LiDAR tile size");
         snapshot->intersections = engine().isect_last_count;
         const auto copy = [&](const auto& values) {
             const size_t bytes = values.size() * sizeof(*values.data_ptr());
@@ -145,6 +170,11 @@ void check(bool fused, bool quantized, LidarSnapshot* snapshot = nullptr) {
         copy(engine().optim.g1_quats);
         copy(engine().optim.g1_scales);
         copy(engine().optim.g1_opacities);
+        copy(engine().optim.g2_means);
+        copy(engine().optim.g2_quats);
+        copy(engine().optim.g2_scales);
+        copy(engine().optim.g2_opacities);
+        if (track) copy(engine().max_weight.value);
         return;
     }
     lidar_step(0);
@@ -162,9 +192,75 @@ void check(bool fused, bool quantized, LidarSnapshot* snapshot = nullptr) {
     require(color != color_state(fused, quantized), "Photo update did not modify color state");
 }
 
+void compare(const std::vector<float>& actual, const std::vector<float>& reference) {
+    require(actual.size() == reference.size(), "LiDAR gradient size mismatch");
+    for (size_t i = 0; i < reference.size(); ++i) {
+        if (!(std::abs(actual[i] - reference[i]) <= 1e-6f + 1e-4f * std::abs(reference[i]))) {
+            std::fprintf(stderr, "LiDAR mismatch at %zu: %.9g vs %.9g\n", i, actual[i], reference[i]);
+            throw std::runtime_error("LiDAR loss, geometry Adam or pruning weight mismatch");
+        }
+    }
+}
+
+void flag(const char* name, bool enabled) {
+#ifdef _WIN32
+    _putenv_s(name, enabled ? "1" : "0");
+#else
+    setenv(name, enabled ? "1" : "0", 1);
+#endif
+}
+
+int bench() {
+    constexpr int n = 7000000;
+    std::mt19937 rng(42);
+    auto unit = [&]() { return float(rng() & 0xffffff) / 16777216.0f; };
+    LidarTrainingView lidar;
+    lidar.viewmat = {{{1,0,0,0}, {0,1,0,0}, {0,0,1,0}, {0,0,0,1}}};
+    lidar.frame_points = 1200;
+    for (int i = 0; i < 400; ++i)
+        lidar.samples.push_back({256 * unit(), 256 * unit(), 2 + 6 * unit()});
+    {
+        std::vector<float3> xyz(n), scales(n, make_float3(-4.6f, -4.4f, -5.0f)), dc(n);
+        std::vector<float4> q(n, make_float4(1, 0, 0, 0));
+        std::vector<float> opacity(n, -1.5f);
+        for (auto& v : xyz)
+            v = make_float3(30 * unit() - 15, 30 * unit() - 15, 16 * unit() - 8);
+        set_data_3dgs(n, view(xyz.data(), {n, 3}), view(q.data(), {n, 4}),
+                      view(scales.data(), {n, 3}), view(opacity.data(), {n, 1}),
+                      view(dc.data(), {n, 3}), view(nullptr, {n, 0, 3}), 0);
+    }
+    // Zero learning rates keep the same projected geometry for every timed pass.
+    EngineStepConfig cfg{};
+    cfg.optim.use_fused_proj_bwd_optim = true;
+    cfg.optim.use_per_splat_bias_correction = true;
+    cfg.optim.quantization_level = 1;
+    cfg.optim.sh_value_bits = cfg.optim.non_sh_optim_bits = cfg.optim.image_bits = 16;
+    cfg.optim.sh_optim_bits = 8;
+    std::vector<double> ms[2];
+    using Clock = std::chrono::steady_clock;
+    for (int round = 0; round < 12; ++round) {
+        for (int i = 0; i < 2; ++i) {
+            const int fused = i ^ (round & 1);
+            flag("SS_NO_LIDAR_FUSION", !fused);
+            backend::device_synchronize();
+            const auto start = Clock::now();
+            for (int j = 0; j < 10; ++j)
+                engine_train_lidar_view(lidar, 0.25f, 1, "3dgs", true, cfg);
+            backend::device_synchronize();
+            if (round) ms[fused].push_back(
+                std::chrono::duration<double, std::milli>(Clock::now() - start).count() / 10);
+        }
+    }
+    for (auto& times : ms) std::sort(times.begin(), times.end());
+    std::printf("LiDAR 7M median ms: separate %.3f, fused %.3f\n", ms[0][5], ms[1][5]);
+    engine_reset();
+    return 0;
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "bench") return bench();
     for (bool fused : {false, true}) {
         for (bool quantized : {false, true}) {
             try {
@@ -176,22 +272,45 @@ int main() {
             }
         }
     }
-    LidarSnapshot masked, dense;
-    for (bool skip : {true, false}) {
-#ifdef _WIN32
-        _putenv_s("SS_NO_TILE_SKIP", skip ? "0" : "1");
-#else
-        setenv("SS_NO_TILE_SKIP", skip ? "0" : "1", 1);
-#endif
-        check(false, false, skip ? &masked : &dense);
+    const bool dump = argc == 3 && std::string(argv[1]) == "dump";
+    const bool cross = argc == 3 && std::string(argv[1]) == "compare";
+    if (argc != 1 && !dump && !cross) return 2;
+    std::fstream file;
+    if (dump || cross) file.open(argv[2], std::ios::binary | (dump ? std::ios::out : std::ios::in));
+    for (bool packed : {true, false}) {
+        for (bool track : {false, true}) {
+            LidarSnapshot sparse, separate, reference;
+            flag("SS_NO_TILE_SKIP", false);
+            flag("SS_NO_LIDAR_SPARSE", false);
+            flag("SS_NO_LIDAR_FUSION", false);
+            check(false, false, &sparse, 0, track, packed);
+            require(!engine().fwd.raw_rgb.data_ptr(), "Expected depth-only LiDAR raster");
+            flag("SS_NO_LIDAR_FUSION", true);
+            check(false, false, &separate, 8, track, packed);
+            compare(sparse.loss_and_moments, separate.loss_and_moments);
+            flag("SS_NO_LIDAR_SPARSE", true);
+            check(false, false, &reference, 8, track, packed);
+            auto& values = sparse.loss_and_moments;
+            compare(values, reference.loss_and_moments);
+            if (!track) {
+                LidarSnapshot dense;
+                flag("SS_NO_TILE_SKIP", true);
+                check(false, false, &dense, 16, false, packed);
+                require(sparse.intersections > 0 && sparse.intersections < dense.intersections,
+                        "LiDAR mask did not cull intersections");
+                compare(values, dense.loss_and_moments);
+            }
+            if (dump || cross) {
+                std::vector<float> other(values.size());
+                const size_t bytes = values.size() * sizeof(float);
+                if (dump) file.write(reinterpret_cast<const char*>(values.data()), bytes);
+                else file.read(reinterpret_cast<char*>(other.data()), bytes);
+                if (!file) return 2;
+                if (cross) compare(values, other);
+            }
+            std::printf("LiDAR raster: packed=%d track=%d PASS\n", packed, track);
+        }
     }
-    require(masked.intersections > 0 && masked.intersections < dense.intersections,
-            "LiDAR mask did not cull intersections");
-    const auto& reference = dense.loss_and_moments;
-    require(masked.loss_and_moments.size() == reference.size(), "LiDAR gradient size mismatch");
-    for (size_t i = 0; i < reference.size(); ++i)
-        require(std::abs(masked.loss_and_moments[i] - reference[i]) <= 1e-6f + 1e-4f * std::abs(reference[i]),
-                "Masked LiDAR loss or geometry Adam moment differs from dense rendering");
     engine_reset();
     return 0;
 }

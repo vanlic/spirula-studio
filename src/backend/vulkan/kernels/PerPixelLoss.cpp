@@ -258,11 +258,9 @@ void dispatch_tiles(const char* entry, int64_t W, int64_t H, int64_t B,
     vkk::dispatch_budgeted(entry, {}, gx, gy, (uint32_t)B, params, size);
 }
 
-// kSsimTile (fused_ssim.slang): 24 where the groupshared it needs fits, else
-// the portable 16. See the constant's comment for what the tile edge costs.
-uint32_t ssim_tile() {
-    return backend::vk::Context::get().caps().max_shared_memory >= 47712u ? 24u
-                                                                         : 16u;
+uint32_t ssim_tile(bool blur_tolerant) {
+    const uint32_t bytes = 47712u + (blur_tolerant ? sizeof(uint32_t) : 0u);
+    return backend::vk::Context::get().caps().max_shared_memory >= bytes ? 24u : 16u;
 }
 
 // fmts, mode: fused_ssim.slang's kSsimFmts, kSsimMode.
@@ -270,8 +268,9 @@ void dispatch_ssim(const char* entry, int64_t W, int64_t H, int64_t B,
                    const void* params, uint32_t size, uint32_t fmts,
                    uint32_t mode) {
     if (W <= 0 || H <= 0 || B <= 0) return;
-    const uint32_t t = ssim_tile();
-    if (std::strcmp(entry, "fused_ssim.ssim_bt_bwd") == 0) {
+    const bool blur_tolerant = std::strcmp(entry, "fused_ssim.ssim_bt_bwd") == 0;
+    const uint32_t t = ssim_tile(blur_tolerant);
+    if (blur_tolerant) {
         const bool supported = backend::vk::supports_workgroup_size("fused_ssim.ssim_bt_bwd_wide", 512u);
         const char* force = spirula::env("VK_SSIM_THREADS");
         const int threads = force ? std::atoi(force) : (t == 24u && supported ? 512 : 256);

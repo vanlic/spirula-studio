@@ -136,6 +136,7 @@ int main(int argc, char** argv) {
     for (auto& v : h_v_dn) v = uf(-0.05f, 0.05f);
     float* d_v_rgb = upload(h_v_rgb);
     float* d_v_depth = upload(h_v_depth);
+    float* d_zero_depth = upload(std::vector<float>(n_pix, 0.0f));
     float* d_v_T = upload(h_v_T);
     float* d_v_med = upload(h_v_med);
     float* d_v_drgb = upload(h_v_drgb);
@@ -374,6 +375,26 @@ int main(int argc, char** argv) {
             if (accum_any(cfg.aw))
                 readback(acc, aw_out.data_ptr(), N * accum_lanes(cfg.aw));
             if (cfg.mw) readback(acc, d_mw, N);
+
+            if (!cfg.depth_grad && !cfg.median && !dist_any(cfg.dt)) {
+                std::vector<float> actual, expected;
+                readback(actual, v_s[0].data_ptr(), v_s[0].numel());
+                auto with_depth = v_render_cfg;
+                std::get<1>(with_depth) = t3f1(d_zero_depth);
+                auto [w2, s2, a2] = rasterize_to_pixels_3dgs_bwd(
+                    N, in_splats, splats_s, gauss_ids, W, H, tile_offsets,
+                    flatten_ids, macro_log2, render_Ts, last_ids, renders, dist_fwd_opt,
+                    cfg.dt, awmap_t, cfg.aw, mw_t, kMwScale, cfg.cut, with_depth,
+                    t3f1(d_v_T), v_med_t, v_dist_opt, 0.0f, std::nullopt, std::nullopt);
+                readback(expected, s2[0].data_ptr(), s2[0].numel());
+                for (size_t i = 0; i < actual.size(); ++i) {
+                    if (!(std::abs(actual[i] - expected[i]) <= 1e-6f + 1e-4f * std::abs(expected[i]))) {
+                        std::fprintf(stderr, "RGB-only gradient mismatch at %zu: %g vs %g\n",
+                                     i, actual[i], expected[i]);
+                        return 1;
+                    }
+                }
+            }
 
             if (cfg.dt == DistortionType::RGB_D) {
                 std::vector<float> got[2];

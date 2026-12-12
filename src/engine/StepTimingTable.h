@@ -191,7 +191,11 @@
   X("quantile.qt_hist_pass",                         Scope,       Scope) \
   X("quantile.qt_select_pass",                       Scope,       Scope) \
   X("lidar_loss.lidar_loss",                         Loss,        Fixed) \
+  X("lidar_raster.lidar_raster_fwd",                 Render,      SplatsPixels) \
+  X("lidar_raster.lidar_raster_track",               Render,      SplatsPixels) \
+  X("lidar_raster.lidar_raster_bwd",                 Backward,    SplatsPixels) \
   X("rasterize_bwd.rasterize_bwd_2d",                Backward,    SplatsPixels) \
+  X("rasterize_bwd_nodepth.rasterize_bwd_2d_nodepth", Backward,   SplatsPixels) \
   X("rasterize_bwd.rasterize_bwd_3dgut",             Backward,    SplatsPixels) \
   X("rasterize_bwd_nodepth.rasterize_bwd_3dgut_nodepth", Backward, SplatsPixels) \
   X("rasterize_fwd.rasterize_fwd_2d",                Render,      SplatsPixels) \

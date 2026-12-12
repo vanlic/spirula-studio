@@ -1265,6 +1265,18 @@ void fill_optim(BgOptimParams& p, float* grids, uint16_t* grids_q16,
     p.total_cells = (uint32_t)total_cells;
 }
 
+void dispatch_optim(const char* entry, BgOptimParams& p, bool quantize, int quant_bits,
+                    bool value_quantize) {
+    const uint32_t qq = quantize ? (quant_bits == 4 ? 4u : 8u) : 0u;
+    const bool ppisp_grid = p.C == 9 && p.L == 8 && p.H == 16 && p.W == 16;
+    // A channel fits in one group, so all TV neighbors can be read before any store.
+    const bool channel_group = !qq && !value_quantize && p.tv_weight > 0 && int64_t(p.L) * p.H * p.W <= 256;
+    const int64_t threads = channel_group ? int64_t(p.N_grids) * p.C * 256 : p.total_cells;
+    const uint32_t layout = channel_group ? 2u : ppisp_grid ? 1u : 0u;
+    vkk::dispatch_ring_flat(entry, backend::vk::SpecList{qq, value_quantize ? 1u : 0u, layout},
+                            threads, 256, &p, sizeof(p), &p.wgs_per_row);
+}
+
 }  // namespace
 
 void fused_bilagrid_tv_adam(
@@ -1284,10 +1296,7 @@ void fused_bilagrid_tv_adam(
                g1_f, g2_f, packed, quant_bounds, nullptr, image_grad,
                cam_indices, N_grids, C_batch, C, L, H, W, lr, tv_weight,
                grad_scale, adam_step, total_cells);
-    const uint32_t qq = quantize ? (quant_bits == 4 ? 4u : 8u) : 0u;
-    vkk::dispatch_ring_flat("bilagrid_optim.bilagrid_tv_adam",
-                            backend::vk::SpecList{qq, value_quantize ? 1u : 0u},
-                            total_cells, 256, &p, sizeof(p), &p.wgs_per_row);
+    dispatch_optim("bilagrid_optim.bilagrid_tv_adam", p, quantize, quant_bits, value_quantize);
 }
 
 void fused_bilagrid_tv_adagrad(
@@ -1306,10 +1315,7 @@ void fused_bilagrid_tv_adagrad(
                accum_f, nullptr, packed, nullptr, quant_bounds, image_grad,
                cam_indices, N_grids, C_batch, C, L, H, W, lr, tv_weight,
                grad_scale, 0, total_cells);
-    const uint32_t qq = quantize ? (quant_bits == 4 ? 4u : 8u) : 0u;
-    vkk::dispatch_ring_flat("bilagrid_optim.bilagrid_tv_adagrad",
-                            backend::vk::SpecList{qq, value_quantize ? 1u : 0u},
-                            total_cells, 256, &p, sizeof(p), &p.wgs_per_row);
+    dispatch_optim("bilagrid_optim.bilagrid_tv_adagrad", p, quantize, quant_bits, value_quantize);
 }
 
 void bilagrid_encode_q16_launch(
